@@ -43,6 +43,7 @@ except Exception as e:
     st.error(f"Error al conectar con Google Sheets: {e}")
     st.stop()
 
+# Barra lateral: precios unitarios y comisión
 st.sidebar.header("Precios unitarios ($)")
 p_12l = st.sidebar.number_input("Bidón 12 L", min_value=0, value=4500, step=500)
 p_20l = st.sidebar.number_input("Bidón 20 L", min_value=0, value=7500, step=500)
@@ -61,8 +62,9 @@ pct_comision = st.sidebar.number_input(
 tasa_comision = pct_comision / 100.0
 
 st.title("💧 Planta de Agua — Planilla Diaria")
-tab1, tab2 = st.tabs(["Cargar entrega", "Control diario"])
+tab1, tab2 = st.tabs(["Cargar entrega", "Control diario y Cierre"])
 
+# --- PESTAÑA 1: CARGAR ENTREGA ---
 with tab1:
     fecha = st.date_input("Fecha", value=datetime.date.today())
 
@@ -100,7 +102,7 @@ with tab1:
         if importe_esperado_form > 0 and float(importe) < importe_esperado_form:
             st.warning(
                 f"⚠️ Importe menor al esperado (${importe_esperado_form:,.2f}). "
-                f"Faltante: **${faltante_form:,.2f}**"
+                f"Faltante en esta entrega: **${faltante_form:,.2f}**"
             )
             confirmar_faltante = st.checkbox(
                 "Confirmar que quiero guardar esta entrega con importe faltante / en $0"
@@ -111,7 +113,7 @@ with tab1:
         comision_venta_previa = float(importe) * tasa_comision
         st.caption(
             f"Importe esperado: **${importe_esperado_form:,.2f}** | "
-            f"Comisión estimada ({pct_comision:.0f}%): **${comision_venta_previa:,.2f}**"
+            f"Comisión ({pct_comision:.0f}%): **${comision_venta_previa:,.2f}**"
         )
 
         notas = st.text_input("Notas", placeholder="Opcional")
@@ -141,17 +143,9 @@ with tab1:
                     value_input_option="USER_ENTERED",
                 )
                 st.cache_resource.clear()
-                if faltante_form > 0:
-                    st.success(
-                        f"Guardado: {cliente.strip()} — Cobrado: ${float(importe):,.2f} "
-                        f"(Faltante: ${faltante_form:,.2f})"
-                    )
-                else:
-                    st.success(
-                        f"Guardado: {cliente.strip()} — Importe: ${float(importe):,.2f} "
-                        f"(Comisión: ${comision_venta_previa:,.2f})"
-                    )
+                st.success(f"Guardado: {cliente.strip()} — Importe: ${float(importe):,.2f}")
 
+# --- PESTAÑA 2: CONTROL DIARIO Y CIERRE DE CAJA ---
 with tab2:
     fecha_ver = st.date_input("Día a revisar", value=datetime.date.today(), key="dia_ver")
     registros = ws_ventas.get_all_records()
@@ -180,12 +174,12 @@ with tab2:
                 + df_dia["Soda"] * p_soda
                 + df_dia["Otro_Cant"] * p_otro
             ).round(2)
-            df_dia["Faltante"] = (df_dia["Importe esperado"] - df_dia["Importe"]).clip(lower=0).round(2)
+            df_dia["Faltante entrega"] = (df_dia["Importe esperado"] - df_dia["Importe"]).clip(lower=0).round(2)
             df_dia[f"Comisión ({pct_comision:.0f}%)"] = (df_dia["Importe"] * tasa_comision).round(2)
 
             columnas_mostrar = COLUMNAS_VENTAS + [
                 "Importe esperado",
-                "Faltante",
+                "Faltante entrega",
                 f"Comisión ({pct_comision:.0f}%)",
             ]
             st.dataframe(df_dia[columnas_mostrar], use_container_width=True, hide_index=True)
@@ -197,50 +191,68 @@ with tab2:
 
             ef = df_dia[df_dia["Forma_Pago"].astype(str).str.strip() == "Efectivo"]["Importe"].sum()
             tr = df_dia[df_dia["Forma_Pago"].astype(str).str.strip() == "Transferencia"]["Importe"].sum()
-            tot = df_dia["Importe"].sum()
-            tot_esperado = df_dia["Importe esperado"].sum()
-            tot_faltante = df_dia["Faltante"].sum()
-            tot_comision = df_dia[f"Comisión ({pct_comision:.0f}%)"].sum()
+            tot_ventas = float(df_dia["Importe"].sum())
+            tot_comision = float(round(tot_ventas * tasa_comision, 2))
+            neto_a_rendir = float(round(tot_ventas - tot_comision, 2))
 
             control = pd.DataFrame(
                 [
-                    {"Producto": "Bidón 12 L", "Cantidad": t12, "Precio unitario": p_12l, "Total esperado": t12 * p_12l},
-                    {"Producto": "Bidón 20 L", "Cantidad": t20, "Precio unitario": p_20l, "Total esperado": t20 * p_20l},
-                    {"Producto": "Soda", "Cantidad": tsoda, "Precio unitario": p_soda, "Total esperado": tsoda * p_soda},
-                    {"Producto": "Otro", "Cantidad": totro, "Precio unitario": p_otro, "Total esperado": totro * p_otro},
-                    {
-                        "Producto": "Total",
-                        "Cantidad": t12 + t20 + tsoda + totro,
-                        "Precio unitario": None,
-                        "Total esperado": tot_esperado,
-                    },
+                    {"Producto": "Bidón 12 L", "Cantidad": t12, "Precio unitario": p_12l, "Total": t12 * p_12l},
+                    {"Producto": "Bidón 20 L", "Cantidad": t20, "Precio unitario": p_20l, "Total": t20 * p_20l},
+                    {"Producto": "Soda", "Cantidad": tsoda, "Precio unitario": p_soda, "Total": tsoda * p_soda},
+                    {"Producto": "Otro", "Cantidad": totro, "Precio unitario": p_otro, "Total": totro * p_otro},
+                    {"Producto": "Total ventas", "Cantidad": t12 + t20 + tsoda + totro, "Precio unitario": None, "Total": tot_ventas},
                 ]
             )
             st.subheader("Control por producto")
             st.dataframe(control, use_container_width=True, hide_index=True)
 
-            m1, m2, m3, m4, m5 = st.columns(5)
+            m1, m2, m3, m4 = st.columns(4)
             m1.metric("Efectivo", f"${ef:,.2f}")
             m2.metric("Transferencia", f"${tr:,.2f}")
-            m3.metric("Total cobrado", f"${tot:,.2f}")
-            m4.metric(f"Comisión ({pct_comision:.0f}%)", f"${tot_comision:,.2f}")
-            m5.metric("Faltante del día", f"${tot_faltante:,.2f}")
+            m3.metric(f"Comisión ({pct_comision:.0f}%)", f"${tot_comision:,.2f}")
+            m4.metric("Neto a rendir", f"${neto_a_rendir:,.2f}")
 
-            st.subheader("Comisión / Faltante del cierre")
-            comision_cierre = st.number_input(
-                "Monto a registrar en cierre ($)",
-                value=float(round(tot_comision, 2)),
-                step=100.0,
+            st.divider()
+            st.subheader("Cierre de caja y control de faltante")
+
+            total_rendido = st.number_input(
+                "Total rendido / entregado en caja ($)",
+                min_value=0.0,
+                value=neto_a_rendir,
+                step=500.0,
             )
-            if st.button("Guardar cierre"):
+
+            diferencia_caja = round(neto_a_rendir - float(total_rendido), 2)
+            faltante_cierre = max(0.0, diferencia_caja)
+            sobrante_cierre = max(0.0, -diferencia_caja)
+
+            c_f1, c_f2 = st.columns(2)
+            with c_f1:
+                if faltante_cierre > 0:
+                    st.error(f"🚨 **FALTANTE DE CAJA: ${faltante_cierre:,.2f}**")
+                else:
+                    st.success("✅ **Faltante de caja: $0.00**")
+            with c_f2:
+                if sobrante_cierre > 0:
+                    st.info(f"➕ Sobrante de caja: **${sobrante_cierre:,.2f}**")
+                else:
+                    st.caption("Sin sobrante.")
+
+            if st.button("Guardar cierre en Google Sheets", use_container_width=True):
                 ws_cierre.append_row(
                     [
                         fecha_ver.strftime("%Y-%m-%d"),
-                        float(comision_cierre),
-                        float(ef),
-                        float(tr),
-                        float(tot),
+                        float(tot_ventas),
+                        float(tot_comision),
+                        float(neto_a_rendir),
+                        float(total_rendido),
+                        float(faltante_cierre),
+                        float(sobrante_cierre),
                     ],
                     value_input_option="USER_ENTERED",
                 )
-                st.success("Cierre guardado en 'Cierre'.")
+                st.cache_resource.clear()
+                st.success(
+                    f"Cierre guardado — Faltante registrado: **${faltante_cierre:,.2f}**"
+                )
