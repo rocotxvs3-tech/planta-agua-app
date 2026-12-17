@@ -1,357 +1,379 @@
-import datetime
-import gspread
+"""
+app.py
+Interfaz Streamlit para gestión de Clientes (Los Lapachos, AB, etc.),
+tablas de reparto separadas por cliente, producción, recuperación y stock de bidones.
+"""
+
+import os
+from datetime import date
 import pandas as pd
 import streamlit as st
-from google.oauth2.service_account import Credentials
 
-st.set_page_config(page_title="Planta de Agua", page_icon="💧", layout="wide")
+from control_bidones import GestorBidones
+from storage_backend import (
+    AlmacenamientoCSVLocal,
+    AlmacenamientoGoogleDrive,
+    cargar_creds_desde_entorno,
+)
 
-SCOPES = [
-    "https://www.googleapis.com/auth/spreadsheets",
-    "https://www.googleapis.com/auth/drive",
-]
 
-COLUMNAS_VENTAS = [
-    "Fecha",
-    "Cliente",
-    "Bidón 12 L",
-    "Bidón 20 L",
-    "Soda",
-    "Otro_Detalle",
-    "Otro_Cant",
-    "Importe",
-    "Efectivo",
-    "Transferencia",
-    "Forma_Pago",
-    "Faltante",
-    "Notas",
-]
+st.set_page_config(
+    page_title="Control de Bidones",
+    page_icon="💧",
+    layout="wide",
+)
+
+
+def _obtener_config_drive():
+    folder_id = ""
+    creds_dict = None
+
+    try:
+        if "drive" in st.secrets:
+            folder_id = str(st.secrets["drive"].get("folder_id", "")).strip()
+        if not folder_id and "DRIVE_FOLDER_ID" in st.secrets:
+            folder_id = str(st.secrets["DRIVE_FOLDER_ID"]).strip()
+        if "gcp_service_account" in st.secrets:
+            creds_dict = dict(st.secrets["gcp_service_account"])
+    except Exception:
+        pass
+
+    if not folder_id:
+        folder_id = os.getenv("DRIVE_FOLDER_ID", "").strip()
+    if not creds_dict:
+        creds_dict = cargar_creds_desde_entorno()
+
+    return folder_id, creds_dict
 
 
 @st.cache_resource
-def conectar_sheets():
-    creds = Credentials.from_service_account_info(
-        st.secrets["gcp_service_account"],
-        scopes=SCOPES,
-    )
-    client = gspread.authorize(creds)
-    return client.open_by_key(st.secrets["SHEET_ID"])
-
-
-def obtener_o_crear_hoja(spreadsheet, nombre, encabezados):
-    try:
-        ws = spreadsheet.worksheet(nombre)
-    except gspread.WorksheetNotFound:
-        ws = spreadsheet.add_worksheet(title=nombre, rows=1000, cols=max(15, len(encabezados) + 2))
-        ws.append_row(encabezados, value_input_option="USER_ENTERED")
-    return ws
-
-
-try:
-    sh = conectar_sheets()
-    ws_ventas = obtener_o_crear_hoja(sh, "Ventas", COLUMNAS_VENTAS)
-    ws_deudas = obtener_o_crear_hoja(
-        sh,
-        "Deudas_Faltantes",
-        ["Fecha", "Cliente", "Importe", "Pagado", "Faltante", "Forma_Pago", "Notas"],
-    )
-    ws_cierre = obtener_o_crear_hoja(
-        sh,
-        "Cierre",
-        ["Fecha", "Total_Ventas", "Comision", "Neto_A_Rendir", "Total_Rendido", "Faltante", "Sobrante"],
-    )
-except Exception as e:
-    st.error(f"Error al conectar con Google Sheets: {e}")
-    st.stop()
-
-# Barra lateral: precios unitarios y comisión
-st.sidebar.header("Precios unitarios ($)")
-p_12l = st.sidebar.number_input("Bidón 12 L", min_value=0, value=4500, step=500)
-p_20l = st.sidebar.number_input("Bidón 20 L", min_value=0, value=7500, step=500)
-p_soda = st.sidebar.number_input("Soda", min_value=0, value=2000, step=100)
-p_otro = st.sidebar.number_input("Otro", min_value=0, value=0, step=100)
-
-st.sidebar.divider()
-st.sidebar.header("Comisión")
-pct_comision = st.sidebar.number_input(
-    "Porcentaje de comisión (%)",
-    min_value=0.0,
-    max_value=100.0,
-    value=20.0,
-    step=1.0,
-)
-tasa_comision = pct_comision / 100.0
-
-st.title("💧 Planta de Agua — Planilla Diaria")
-tab1, tab2, tab3 = st.tabs(["Cargar entrega", "Control diario y Cierre", "Deudas / Faltantes"])
-
-# --- PESTAÑA 1: CARGAR ENTREGA ---
-with tab1:
-    if "reset_id" not in st.session_state:
-        st.session_state["reset_id"] = 0
-    rid = st.session_state["reset_id"]
-
-    if "mensaje_guardado" in st.session_state and st.session_state["mensaje_guardado"]:
-        st.success(st.session_state["mensaje_guardado"])
-        st.session_state["mensaje_guardado"] = ""
-
-    fecha = st.date_input("Fecha", value=datetime.date.today(), key=f"fecha_{rid}")
-    cliente = st.text_input("Cliente", placeholder="Ej: Flores Ruth", key=f"cliente_{rid}")
-
-    c1, c2, c3, c4 = st.columns(4)
-    with c1:
-        b12 = st.number_input("Bidón 12 L", min_value=0, step=1, value=0, key=f"b12_{rid}")
-    with c2:
-        b20 = st.number_input("Bidón 20 L", min_value=0, step=1, value=0, key=f"b20_{rid}")
-    with c3:
-        soda = st.number_input("Soda", min_value=0, step=1, value=0, key=f"soda_{rid}")
-    with c4:
-        otro_cant = st.number_input("Otro (Cant.)", min_value=0, step=1, value=0, key=f"otro_cant_{rid}")
-
-    otro_detalle = st.text_input("Detalle 'Otro'", placeholder="Ej: 1 DV", key=f"otro_det_{rid}")
-
-    col_i, col_p = st.columns(2)
-    with col_i:
-        importe = st.number_input(
-            "Importe ($)",
-            min_value=0.0,
-            value=0.0,
-            step=500.0,
-            key=f"importe_{rid}",
+def obtener_gestor() -> GestorBidones:
+    folder_id, creds_dict = _obtener_config_drive()
+    if folder_id and creds_dict:
+        storage = AlmacenamientoGoogleDrive(
+            folder_id=folder_id,
+            service_account_info=creds_dict,
+            cache_dir="data",
         )
-    with col_p:
-        forma_pago = st.radio(
-            "Forma de pago",
-            ["Efectivo", "Transferencia", "Mixto (Efectivo + Transferencia)", "Fiado"],
-            horizontal=False,
-            key=f"pago_{rid}",
-        )
+        return GestorBidones(data_dir="data", storage=storage)
 
-    if forma_pago == "Efectivo":
-        monto_ef = float(importe)
-        monto_tr = 0.0
-        pagado = monto_ef
-    elif forma_pago == "Transferencia":
-        monto_ef = 0.0
-        monto_tr = float(importe)
-        pagado = monto_tr
-    elif forma_pago == "Mixto (Efectivo + Transferencia)":
-        m_col1, m_col2 = st.columns(2)
-        with m_col1:
-            monto_ef = float(
-                st.number_input("Monto en Efectivo ($)", min_value=0.0, value=0.0, step=500.0, key=f"ef_{rid}")
-            )
-        with m_col2:
-            monto_tr = float(
-                st.number_input("Monto por Transferencia ($)", min_value=0.0, value=0.0, step=500.0, key=f"tr_{rid}")
-            )
-        pagado = round(monto_ef + monto_tr, 2)
-    else:  # Fiado
-        monto_ef = float(
-            st.number_input("Entrega a cuenta en Efectivo ($)", min_value=0.0, value=0.0, step=500.0, key=f"ef_{rid}")
-        )
-        monto_tr = float(
-            st.number_input("Entrega a cuenta por Transferencia ($)", min_value=0.0, value=0.0, step=500.0, key=f"tr_{rid}")
-        )
-        pagado = round(monto_ef + monto_tr, 2)
+    storage = AlmacenamientoCSVLocal(data_dir="data")
+    return GestorBidones(data_dir="data", storage=storage)
 
-    referencia_productos = round(
-        float((b12 * p_12l) + (b20 * p_20l) + (soda * p_soda) + (otro_cant * p_otro)),
-        2,
-    )
-    monto_objetivo = max(float(importe), referencia_productos)
-    faltante_entrega = round(max(0.0, monto_objetivo - pagado), 2)
 
-    if forma_pago == "Fiado" or faltante_entrega > 0:
-        nombre_deudor = cliente.strip() if cliente.strip() else "(Sin nombre de cliente)"
-        st.warning(
-            f"⚠️ **FALTA DINERO / DEUDA REGISTRADA:** a **{nombre_deudor}** le faltan "
-            f"**${faltante_entrega:,.2f}** (Referencia productos: ${referencia_productos:,.2f} | "
-            f"Importe: ${float(importe):,.2f} | Pagado: ${pagado:,.2f}). "
-            f"Se guardará igual sin modificar el importe y quedará anotado a su nombre."
-        )
+def df_seguro(filas, columnas=None):
+    if not filas:
+        return pd.DataFrame(columns=columnas or [])
+    return pd.DataFrame(filas)
 
-    comision_venta_previa = pagado * tasa_comision
+
+def main() -> None:
+    gestor = obtener_gestor()
+    usa_drive = isinstance(gestor.storage, AlmacenamientoGoogleDrive)
+
+    st.title("💧 Control de Bidones — Producción, Stock y Repartos")
     st.caption(
-        f"Referencia productos: **${referencia_productos:,.2f}** | Pagado: **${pagado:,.2f}** | "
-        f"Faltante: **${faltante_entrega:,.2f}** | "
-        f"Comisión ({pct_comision:.0f}% sobre pagado): **${comision_venta_previa:,.2f}**"
+        "Modo activo: **Google Drive sincronizado**"
+        if usa_drive
+        else "Modo activo: **CSV Local (`data/`)** — Configurá `st.secrets` o `DRIVE_FOLDER_ID` para usar Google Drive."
     )
 
-    notas = st.text_input("Notas", placeholder="Ej: Paga el viernes / Deja bidón", key=f"notas_{rid}")
+    stock = gestor.obtener_stock()
+    total_stock = sum(stock.values())
 
-    if st.button("Guardar", use_container_width=True, key=f"btn_guardar_{rid}"):
-        if not cliente.strip():
-            st.warning("Ingresa el nombre del cliente.")
-        elif (b12 + b20 + soda + otro_cant) == 0 and float(importe) == 0 and pagado == 0:
-            st.warning("Ingresa al menos un producto o un importe.")
-        else:
-            fecha_str = fecha.strftime("%Y-%m-%d")
-            cliente_limpio = cliente.strip()
-            notas_limpias = notas.strip()
+    with st.sidebar:
+        st.header("📦 Stock Actual")
+        st.metric("Vacíos", stock["VACIOS"])
+        st.metric("Llenos", stock["LLENOS"])
+        st.metric("Recuperados", stock["RECUPERADOS"])
+        st.metric("Total en planta", total_stock)
 
-            ws_ventas.append_row(
-                [
-                    fecha_str,
-                    cliente_limpio,
-                    int(b12),
-                    int(b20),
-                    int(soda),
-                    otro_detalle.strip(),
-                    int(otro_cant),
-                    float(importe),
-                    float(monto_ef),
-                    float(monto_tr),
-                    forma_pago,
-                    float(faltante_entrega),
-                    notas_limpias,
-                ],
-                value_input_option="USER_ENTERED",
-            )
-
-            if faltante_entrega > 0 or forma_pago == "Fiado":
-                ws_deudas.append_row(
-                    [
-                        fecha_str,
-                        cliente_limpio,
-                        float(monto_objetivo),
-                        float(pagado),
-                        float(faltante_entrega),
-                        forma_pago,
-                        notas_limpias,
-                    ],
-                    value_input_option="USER_ENTERED",
-                )
-
-            st.cache_resource.clear()
-            st.session_state["reset_id"] = rid + 1
-            if faltante_entrega > 0:
-                st.session_state["mensaje_guardado"] = (
-                    f"Guardado — Falta **${faltante_entrega:,.2f}** a nombre de **{cliente_limpio}**."
-                )
-            else:
-                st.session_state["mensaje_guardado"] = (
-                    f"Guardado: {cliente_limpio} — Pagado: ${pagado:,.2f}"
-                )
-            st.rerun()
-
-# --- PESTAÑA 2: CONTROL DIARIO Y CIERRE DE CAJA ---
-with tab2:
-    fecha_ver = st.date_input("Día a revisar", value=datetime.date.today(), key="dia_ver")
-    registros = ws_ventas.get_all_records()
-
-    if not registros:
-        st.info("Todavía no hay entregas registradas.")
-    else:
-        df = pd.DataFrame(registros)
-        df.columns = [str(c).strip() for c in df.columns]
-
-        for col in COLUMNAS_VENTAS:
-            if col not in df.columns:
-                df[col] = "" if col in ["Fecha", "Cliente", "Otro_Detalle", "Forma_Pago", "Notas"] else 0
-
-        df_dia = df[df["Fecha"].astype(str).str.strip() == fecha_ver.strftime("%Y-%m-%d")].copy()
-
-        if df_dia.empty:
-            st.info("Sin movimientos en la fecha elegida.")
-        else:
-            for col in ["Bidón 12 L", "Bidón 20 L", "Soda", "Otro_Cant", "Importe", "Efectivo", "Transferencia", "Faltante"]:
-                df_dia[col] = pd.to_numeric(df_dia[col], errors="coerce").fillna(0)
-
-            df_dia["Pagado"] = (df_dia["Efectivo"] + df_dia["Transferencia"]).round(2)
-            df_dia[f"Comisión ({pct_comision:.0f}%)"] = (df_dia["Pagado"] * tasa_comision).round(2)
-
-            st.dataframe(df_dia, use_container_width=True, hide_index=True)
-
-            t12 = int(df_dia["Bidón 12 L"].sum())
-            t20 = int(df_dia["Bidón 20 L"].sum())
-            tsoda = int(df_dia["Soda"].sum())
-            totro = int(df_dia["Otro_Cant"].sum())
-
-            ef = float(df_dia["Efectivo"].sum())
-            tr = float(df_dia["Transferencia"].sum())
-            tot_pagado = float(round(ef + tr, 2))
-            tot_importe = float(df_dia["Importe"].sum())
-            tot_faltante_dia = float(df_dia["Faltante"].sum())
-            tot_comision = float(round(tot_pagado * tasa_comision, 2))
-            neto_a_rendir = float(round(tot_pagado - tot_comision, 2))
-
-            control = pd.DataFrame(
-                [
-                    {"Producto": "Bidón 12 L", "Cantidad": t12, "Precio ref.": p_12l, "Subtotal ref.": t12 * p_12l},
-                    {"Producto": "Bidón 20 L", "Cantidad": t20, "Precio ref.": p_20l, "Subtotal ref.": t20 * p_20l},
-                    {"Producto": "Soda", "Cantidad": tsoda, "Precio ref.": p_soda, "Subtotal ref.": tsoda * p_soda},
-                    {"Producto": "Otro", "Cantidad": totro, "Precio ref.": p_otro, "Subtotal ref.": totro * p_otro},
-                    {"Producto": "Total", "Cantidad": t12 + t20 + tsoda + totro, "Precio ref.": None, "Subtotal ref.": tot_importe},
-                ]
-            )
-            st.subheader("Control por producto")
-            st.dataframe(control, use_container_width=True, hide_index=True)
-
-            m1, m2, m3, m4, m5 = st.columns(5)
-            m1.metric("Efectivo", f"${ef:,.2f}")
-            m2.metric("Transferencia", f"${tr:,.2f}")
-            m3.metric("Total pagado", f"${tot_pagado:,.2f}")
-            m4.metric(f"Comisión ({pct_comision:.0f}%)", f"${tot_comision:,.2f}")
-            m5.metric("Faltante en entregas", f"${tot_faltante_dia:,.2f}")
-
-            if tot_faltante_dia > 0:
-                deudores_hoy = df_dia[df_dia["Faltante"] > 0][["Cliente", "Importe", "Pagado", "Faltante", "Forma_Pago"]]
-                st.warning("Clientes con faltante / deuda en este día:")
-                st.dataframe(deudores_hoy, use_container_width=True, hide_index=True)
-
+        if usa_drive:
             st.divider()
-            st.subheader("Cierre de caja")
+            st.subheader("☁️ Google Drive")
+            if st.button("🔄 Sincronizar desde Drive", use_container_width=True):
+                try:
+                    for arch in [
+                        "clientes.csv",
+                        "repartos.csv",
+                        "produccion.csv",
+                        "recuperacion.csv",
+                        "stock_actual.csv",
+                    ]:
+                        gestor.storage.descargar_a_local(arch)
+                    st.success("Datos sincronizados desde Drive.")
+                    st.rerun()
+                except Exception as e:
+                    st.error(str(e))
 
-            total_rendido = st.number_input(
-                "Total rendido / entregado en caja ($)",
-                min_value=0.0,
-                value=neto_a_rendir,
-                step=500.0,
+        st.divider()
+        with st.expander("⚙️ Ajustar stock inicial / conteo físico"):
+            with st.form("form_ajuste_stock"):
+                v_ini = st.number_input("Vacíos", min_value=0, value=int(stock["VACIOS"]), step=1)
+                l_ini = st.number_input("Llenos", min_value=0, value=int(stock["LLENOS"]), step=1)
+                r_ini = st.number_input("Recuperados", min_value=0, value=int(stock["RECUPERADOS"]), step=1)
+                if st.form_submit_button("Guardar ajuste"):
+                    try:
+                        gestor.ajustar_stock_inicial(int(v_ini), int(l_ini), int(r_ini))
+                        st.success("Stock actualizado.")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(str(e))
+
+        st.divider()
+        st.subheader("📤 Exportar tablas")
+        if st.button("Generar CSV por cliente", use_container_width=True):
+            try:
+                rutas = gestor.exportar_tablas_por_cliente()
+                st.success(f"Exportados {len(rutas)} archivo(s) en `data/tablas_clientes/`.")
+            except Exception as e:
+                st.error(str(e))
+
+    tab_resumen, tab_clientes, tab_repartos, tab_produccion, tab_recuperacion = st.tabs(
+        [
+            "📊 Resumen General",
+            "👥 Clientes",
+            "🚚 Repartos por Cliente",
+            "🏭 Producción",
+            "♻️ Recuperación",
+        ]
+    )
+
+    with tab_resumen:
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Bidones Vacíos", stock["VACIOS"])
+        c2.metric("Bidones Llenos", stock["LLENOS"])
+        c3.metric("Bidones Recuperados", stock["RECUPERADOS"])
+        c4.metric("Total Planta", total_stock)
+
+        st.subheader("Resumen de saldos por cliente")
+        clientes = gestor.listar_clientes()
+        resumenes = []
+        for c in clientes:
+            nombre = c["nombre_cliente"]
+            r = gestor.resumen_cliente(nombre)
+            resumenes.append(
+                {
+                    "ID Cliente": c["id_cliente"],
+                    "Cliente": nombre,
+                    "Movimientos": r["movimientos"],
+                    "Llenos Entregados": r["llenos_entregados"],
+                    "Vacíos Retirados": r["vacios_retirados"],
+                    "Recuperados Ingresados": r["recuperados_ingresados"],
+                    "Saldo en Cliente": r["saldo_bidones_en_cliente"],
+                }
+            )
+        st.dataframe(df_seguro(resumenes), use_container_width=True, hide_index=True)
+
+        st.subheader("Todos los movimientos de reparto (tabla maestra)")
+        st.dataframe(
+            df_seguro(
+                gestor.listar_repartos(),
+                [
+                    "id_reparto",
+                    "fecha",
+                    "cliente",
+                    "llenos_entregados",
+                    "vacios_retirados",
+                    "recuperados_ingresados",
+                    "remito",
+                    "observaciones",
+                ],
+            ),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+    with tab_clientes:
+        col_form, col_tabla = st.columns([1, 2])
+        with col_form:
+            st.subheader("Agregar cliente")
+            with st.form("form_nuevo_cliente", clear_on_submit=True):
+                nombre_cli = st.text_input("Nombre del cliente", placeholder="Ej: Los Lapachos, AB, etc.")
+                notas_cli = st.text_area("Notas / observaciones", placeholder="Dirección, contacto, referencia...")
+                if st.form_submit_button("Guardar cliente", use_container_width=True):
+                    try:
+                        creado = gestor.agregar_cliente(nombre_cli, notas_cli)
+                        st.success(f"Cliente listo: {creado['id_cliente']} - {creado['nombre_cliente']}")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(str(e))
+
+        with col_tabla:
+            st.subheader("Clientes registrados")
+            st.dataframe(
+                df_seguro(gestor.listar_clientes(), ["id_cliente", "nombre_cliente", "activo", "notas"]),
+                use_container_width=True,
+                hide_index=True,
             )
 
-            diferencia_caja = round(neto_a_rendir - float(total_rendido), 2)
-            faltante_cierre = max(0.0, diferencia_caja)
-            sobrante_cierre = max(0.0, -diferencia_caja)
+    with tab_repartos:
+        st.subheader("Registrar nuevo reparto")
+        nombres_clientes = [c["nombre_cliente"] for c in gestor.listar_clientes()]
 
-            c_f1, c_f2 = st.columns(2)
-            with c_f1:
-                if faltante_cierre > 0:
-                    st.error(f"🚨 **FALTANTE DE CAJA: ${faltante_cierre:,.2f}**")
-                else:
-                    st.success("✅ **Faltante de caja: $0.00**")
-            with c_f2:
-                if sobrante_cierre > 0:
-                    st.info(f"➕ Sobrante de caja: **${sobrante_cierre:,.2f}**")
-                else:
-                    st.caption("Sin sobrante.")
+        with st.form("form_reparto", clear_on_submit=True):
+            rc1, rc2, rc3 = st.columns(3)
+            with rc1:
+                cli_sel = st.selectbox("Cliente", options=nombres_clientes)
+                fecha_rep = st.date_input("Fecha", value=date.today())
+            with rc2:
+                llenos_ent = st.number_input("Llenos entregados", min_value=0, value=0, step=1)
+                vacios_ret = st.number_input("Vacíos retirados", min_value=0, value=0, step=1)
+            with rc3:
+                recup_ing = st.number_input("Recuperados ingresados", min_value=0, value=0, step=1)
+                remito_rep = st.text_input("Remito / Guía", placeholder="Ej: R-0001")
+            obs_rep = st.text_input("Observaciones (opcional)")
 
-            if st.button("Guardar cierre en Google Sheets", use_container_width=True):
-                ws_cierre.append_row(
-                    [
-                        fecha_ver.strftime("%Y-%m-%d"),
-                        float(tot_pagado),
-                        float(tot_comision),
-                        float(neto_a_rendir),
-                        float(total_rendido),
-                        float(faltante_cierre),
-                        float(sobrante_cierre),
-                    ],
-                    value_input_option="USER_ENTERED",
-                )
-                st.cache_resource.clear()
-                st.success(f"Cierre guardado — Faltante de caja: **${faltante_cierre:,.2f}**")
+            if st.form_submit_button("Registrar reparto", use_container_width=True):
+                try:
+                    reg = gestor.registrar_reparto(
+                        cliente=cli_sel,
+                        llenos_entregados=int(llenos_ent),
+                        vacios_retirados=int(vacios_ret),
+                        recuperados_ingresados=int(recup_ing),
+                        remito=remito_rep,
+                        fecha=fecha_rep.isoformat(),
+                        observaciones=obs_rep,
+                    )
+                    st.success(f"Reparto registrado: {reg['id_reparto']} ({reg['cliente']})")
+                    st.rerun()
+                except Exception as e:
+                    st.error(str(e))
 
-# --- PESTAÑA 3: DEUDAS / FALTANTES ---
-with tab3:
-    st.subheader("Registro de clientes a los que les faltó dinero / Fiados")
-    deudas_reg = ws_deudas.get_all_records()
-    if not deudas_reg:
-        st.info("No hay faltantes ni fiados registrados todavía.")
-    else:
-        df_deudas = pd.DataFrame(deudas_reg)
-        st.dataframe(df_deudas, use_container_width=True, hide_index=True)
-        if "Faltante" in df_deudas.columns:
-            df_deudas["Faltante"] = pd.to_numeric(df_deudas["Faltante"], errors="coerce").fillna(0)
-            st.metric("Total acumulado de faltantes / fiados", f"${df_deudas['Faltante'].sum():,.2f}")
-            
+        st.divider()
+        st.subheader("Tablas de reparto separadas por cliente")
+
+        if nombres_clientes:
+            subtabs = st.tabs(nombres_clientes)
+            for idx, nombre_cli in enumerate(nombres_clientes):
+                with subtabs[idx]:
+                    res = gestor.resumen_cliente(nombre_cli)
+                    m1, m2, m3, m4 = st.columns(4)
+                    m1.metric("Llenos Entregados", res["llenos_entregados"])
+                    m2.metric("Vacíos Retirados", res["vacios_retirados"])
+                    m3.metric("Recuperados Ingresados", res["recuperados_ingresados"])
+                    m4.metric("Saldo en Cliente", res["saldo_bidones_en_cliente"])
+
+                    filas_cli = gestor.obtener_repartos_cliente(nombre_cli)
+                    df_cli = df_seguro(
+                        filas_cli,
+                        [
+                            "id_reparto",
+                            "fecha",
+                            "cliente",
+                            "llenos_entregados",
+                            "vacios_retirados",
+                            "recuperados_ingresados",
+                            "remito",
+                            "observaciones",
+                        ],
+                    )
+                    st.dataframe(df_cli, use_container_width=True, hide_index=True)
+
+                    csv_bytes = df_cli.to_csv(index=False).encode("utf-8")
+                    slug = nombre_cli.lower().replace(" ", "_")
+                    st.download_button(
+                        label=f"⬇️ Descargar CSV de {nombre_cli}",
+                        data=csv_bytes,
+                        file_name=f"reparto_{slug}.csv",
+                        mime="text/csv",
+                        key=f"dl_{slug}",
+                    )
+
+    with tab_produccion:
+        st.subheader("Registrar producción (llenado)")
+        with st.form("form_produccion", clear_on_submit=True):
+            pc1, pc2, pc3 = st.columns(3)
+            with pc1:
+                fecha_prd = st.date_input("Fecha", value=date.today(), key="fecha_prd")
+                turno_prd = st.text_input("Turno / Lote", value="GENERAL")
+            with pc2:
+                llenos_prod = st.number_input("Llenos producidos", min_value=0, value=0, step=1)
+                vacios_us = st.number_input("Vacíos usados", min_value=0, value=0, step=1)
+            with pc3:
+                recup_us = st.number_input("Recuperados usados", min_value=0, value=0, step=1)
+                desc_prd = st.number_input("Descarte en producción", min_value=0, value=0, step=1)
+            obs_prd = st.text_input("Observaciones de producción", key="obs_prd")
+
+            if st.form_submit_button("Registrar producción", use_container_width=True):
+                try:
+                    reg = gestor.registrar_produccion(
+                        llenos_producidos=int(llenos_prod),
+                        vacios_usados=int(vacios_us),
+                        recuperados_usados=int(recup_us),
+                        descarte_produccion=int(desc_prd),
+                        turno_lote=turno_prd,
+                        fecha=fecha_prd.isoformat(),
+                        observaciones=obs_prd,
+                    )
+                    st.success(f"Producción registrada: {reg['id_produccion']}")
+                    st.rerun()
+                except Exception as e:
+                    st.error(str(e))
+
+        st.subheader("Historial de producción")
+        st.dataframe(
+            df_seguro(
+                gestor.listar_produccion(),
+                [
+                    "id_produccion",
+                    "fecha",
+                    "turno_lote",
+                    "llenos_producidos",
+                    "vacios_usados",
+                    "recuperados_usados",
+                    "descarte_produccion",
+                    "observaciones",
+                ],
+            ),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+    with tab_recuperacion:
+        st.subheader("Procesar bidones recuperados")
+        with st.form("form_recuperacion", clear_on_submit=True):
+            kc1, kc2, kc3 = st.columns(3)
+            with kc1:
+                fecha_rec = st.date_input("Fecha", value=date.today(), key="fecha_rec")
+                rec_proc = st.number_input("Recuperados procesados", min_value=0, value=0, step=1)
+            with kc2:
+                aptos = st.number_input("Aptos (pasan a Vacíos)", min_value=0, value=0, step=1)
+            with kc3:
+                descartados = st.number_input("Descartados / Merma", min_value=0, value=0, step=1)
+            obs_rec = st.text_input("Observaciones de recuperación", key="obs_rec")
+
+            if st.form_submit_button("Registrar recuperación", use_container_width=True):
+                try:
+                    reg = gestor.registrar_recuperacion(
+                        recuperados_procesados=int(rec_proc),
+                        aptos_a_vacios=int(aptos),
+                        descartados=int(descartados),
+                        fecha=fecha_rec.isoformat(),
+                        observaciones=obs_rec,
+                    )
+                    st.success(f"Recuperación registrada: {reg['id_recuperacion']}")
+                    st.rerun()
+                except Exception as e:
+                    st.error(str(e))
+
+        st.subheader("Historial de recuperación")
+        st.dataframe(
+            df_seguro(
+                gestor.listar_recuperacion(),
+                [
+                    "id_recuperacion",
+                    "fecha",
+                    "recuperados_procesados",
+                    "aptos_a_vacios",
+                    "descartados",
+                    "observaciones",
+                ],
+            ),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+
+if __name__ == "__main__":
+    main()
