@@ -44,12 +44,14 @@ ENCABEZADOS_RESUMEN = [
     "Rendir_Productos",
     "Dispensador_Natural",
     "Comision",
+    "Comision_Pagada_Ef",
+    "Deuda_Comision",
     "Viaticos",
+    "Combustible",
     "Extras",
     "Neto_a_Rendir",
     "Efectivo_Caja",
     "Transferencias",
-    "Combustible",
     "Total_Deudas",
     "Cobros_Efectivo_Clientes",
     "Empresas_Total",
@@ -75,7 +77,7 @@ ENCABEZADOS_IVA = [
 
 st.set_page_config(page_title="Planta de Agua — Carga Diaria", layout="wide")
 st.title("Control Diario de Repartos y Cierre Contable")
-st.caption("Carga diaria en Google Sheets, dispensador fuera de comisión y cierre mensual para la contadora.")
+st.caption("Pago de gastos y comisión desde efectivo, deuda de comisión si no alcanza y cierre mensual.")
 
 
 # ------------------------------------------------------------------------------
@@ -117,6 +119,25 @@ def calcular_rendir_productos(df_prod: pd.DataFrame) -> tuple[pd.DataFrame, floa
     dispensador_rendir = round(num_seguro(df_p.loc[mask_disp, "Rendir"].sum()), 2)
     productos_sin_disp = round(total_bruto - dispensador_rendir, 2)
     return df_p, total_bruto, dispensador_rendir, productos_sin_disp
+
+
+def calcular_pago_efectivo(efectivo_caja: float, combustible: float, viaticos: float, extras: float, comision_monto: float):
+    """
+    Del efectivo se pagan primero combustible, viáticos y extras (estacionamiento).
+    Con el efectivo restante se paga la comisión; si no alcanza, queda deuda de comisión.
+    """
+    ef = num_seguro(efectivo_caja)
+    comb = num_seguro(combustible)
+    viat = num_seguro(viaticos)
+    ext = num_seguro(extras)
+    com = num_seguro(comision_monto)
+
+    gastos_operativos_ef = round(comb + viat + ext, 2)
+    efectivo_disponible_com = round(ef - gastos_operativos_ef, 2)
+    comision_pagada_ef = round(min(com, max(0.0, efectivo_disponible_com)), 2)
+    deuda_comision = round(max(0.0, com - max(0.0, efectivo_disponible_com)), 2)
+
+    return gastos_operativos_ef, efectivo_disponible_com, comision_pagada_ef, deuda_comision
 
 
 # ------------------------------------------------------------------------------
@@ -386,6 +407,15 @@ def crear_hoja_diaria(
     # El dispensador figura en el total bruto, pero NO entra en la comisión
     base_comision = round(productos_sin_disp + emp_total, 2) if incluir_empresas_comision else productos_sin_disp
     comision_monto = round(base_comision * (num_seguro(comision_pct) / 100.0), 2)
+
+    gastos_operativos_ef, efectivo_disponible_com, comision_pagada_ef, deuda_comision = calcular_pago_efectivo(
+        efectivo_caja=efectivo_caja,
+        combustible=combustible,
+        viaticos=viaticos,
+        extras=extras,
+        comision_monto=comision_monto,
+    )
+
     total_gastos = round(comision_monto + num_seguro(viaticos) + num_seguro(extras) + num_seguro(combustible), 2)
     neto_a_rendir = round(total_bruto - total_gastos, 2)
 
@@ -437,9 +467,13 @@ def crear_hoja_diaria(
         ["Concepto", "Monto", "Detalle"],
         ["Base de comisión", base_comision, detalle_com],
         ["Comisión por venta", comision_monto, detalle_com],
-        ["Viáticos", num_seguro(viaticos), ""],
-        ["Combustible", num_seguro(combustible), ""],
-        ["Extras", num_seguro(extras), ""],
+        ["Combustible (se paga del efectivo)", num_seguro(combustible), ""],
+        ["Viáticos (se pagan del efectivo)", num_seguro(viaticos), ""],
+        ["Extras / Estacionamiento (se pagan del efectivo)", num_seguro(extras), ""],
+        ["Total Combustible + Viáticos + Extras", gastos_operativos_ef, "Descontado del efectivo"],
+        ["Efectivo restante para comisión", efectivo_disponible_com, "Efectivo - (Comb + Viát + Extras)"],
+        ["Comisión pagada del efectivo", comision_pagada_ef, ""],
+        ["DEUDA DE COMISIÓN (si no alcanza efectivo)", deuda_comision, "Pendiente si el efectivo no cubre la comisión"],
         ["Total Gastos", total_gastos, ""],
         ["Neto a Rendir", neto_a_rendir, "Bruto - Gastos"],
         ["Total Billetes Contados", num_seguro(total_billetes), ""],
@@ -561,12 +595,14 @@ def crear_hoja_diaria(
         "Rendir_Productos": total_bruto,
         "Dispensador_Natural": dispensador_rendir,
         "Comision": comision_monto,
+        "Comision_Pagada_Ef": comision_pagada_ef,
+        "Deuda_Comision": deuda_comision,
         "Viaticos": num_seguro(viaticos),
+        "Combustible": num_seguro(combustible),
         "Extras": num_seguro(extras),
         "Neto_a_Rendir": neto_a_rendir,
         "Efectivo_Caja": num_seguro(efectivo_caja),
         "Transferencias": total_transf,
-        "Combustible": num_seguro(combustible),
         "Total_Deudas": total_deudas,
         "Cobros_Efectivo_Clientes": cobros_ef_clientes,
         "Empresas_Total": emp_total,
@@ -645,18 +681,18 @@ with tab1:
     k3.metric("Base Productos p/ Comisión ($)", f"{prod_sin_disp_prev:,.2f}")
 
 with tab2:
-    st.subheader("Gastos, billetes y control de caja")
+    st.subheader("Gastos, pago desde efectivo y deuda de comisión")
     c1, c2, c3, c4 = st.columns(4)
     comision_pct = c1.number_input("Comisión (%)", min_value=0.0, max_value=100.0, value=20.0, step=1.0)
-    viaticos = c2.number_input("Viáticos ($)", min_value=0.0, value=7500.0, step=500.0)
-    combustible = c3.number_input("Combustible ($)", min_value=0.0, value=0.0, step=1000.0)
-    extras = c4.number_input("Extras ($)", min_value=0.0, value=0.0, step=500.0)
+    combustible = c2.number_input("Combustible ($)", min_value=0.0, value=0.0, step=1000.0)
+    viaticos = c3.number_input("Viáticos ($)", min_value=0.0, value=7500.0, step=500.0)
+    extras = c4.number_input("Extras / Estacionamiento ($)", min_value=0.0, value=0.0, step=500.0)
 
     incluir_empresas_comision = st.checkbox(
         "Incluir total de empresas (con IVA) en el cálculo de comisión",
         value=True,
     )
-    st.caption("Nota: Dispensador Natural figura en el total bruto pero no se suma en la comisión.")
+    st.caption("Nota: Dispensador Natural figura en el total bruto pero no entra en la comisión.")
 
     st.divider()
     st.subheader("Conteo de billetes")
@@ -689,6 +725,24 @@ with tab2:
         st.metric("Total Efectivo en Caja ($)", f"{efectivo_caja:,.2f}")
     else:
         efectivo_caja = st.number_input("Total Efectivo en Caja ($)", min_value=0.0, value=total_billetes, step=1000.0)
+
+    # Vista previa de pago desde efectivo y deuda de comisión
+    comision_prev = round(prod_sin_disp_prev * (num_seguro(comision_pct) / 100.0), 2)
+    gastos_ef_prev, ef_disp_prev, com_pag_prev, deuda_com_prev = calcular_pago_efectivo(
+        efectivo_caja=efectivo_caja,
+        combustible=combustible,
+        viaticos=viaticos,
+        extras=extras,
+        comision_monto=comision_prev,
+    )
+    st.divider()
+    st.subheader("Control de efectivo y deuda de comisión")
+    p1, p2, p3 = st.columns(3)
+    p1.metric("Combustible + Viáticos + Extras ($)", f"{gastos_ef_prev:,.2f}")
+    p2.metric("Comisión Pagada en Efectivo ($)", f"{com_pag_prev:,.2f}")
+    p3.metric("Deuda de Comisión ($)", f"{deuda_com_prev:,.2f}")
+    if deuda_com_prev > 0:
+        st.warning(f"El efectivo no alcanza para cubrir toda la comisión: queda una **Deuda de Comisión de ${deuda_com_prev:,.2f}** (efectivo disponible tras gastos: ${ef_disp_prev:,.2f}).")
 
 with tab3:
     df_tr_ext, df_cli_ext = cargar_movimientos_externos(sh, pestana_externa, fecha_dia, st.session_state.refresh_cierre)
@@ -736,10 +790,10 @@ with tab4:
     st.caption("Los precios unitarios de empresa expresan el Total con IVA; la comisión se calcula sobre este Total c/ IVA y se discrimina Neto e IVA 21%.")
 
     with st.expander("Precios unitarios para empresas (con IVA incluido, ajustables)", expanded=False):
-        p1, p2, p3 = st.columns(3)
-        p_a12 = p1.number_input("Unitario A12L c/IVA ($)", value=PRECIOS_EMPRESA_DEFAULT["A12L"], step=0.001, format="%.3f")
-        p_a20 = p2.number_input("Unitario A20L c/IVA ($)", value=PRECIOS_EMPRESA_DEFAULT["A20L"], step=0.001, format="%.3f")
-        p_s15 = p3.number_input("Unitario S1,5L c/IVA ($)", value=PRECIOS_EMPRESA_DEFAULT["S1_5L"], step=1.0, format="%.2f")
+        c_p1, c_p2, c_p3 = st.columns(3)
+        p_a12 = c_p1.number_input("Unitario A12L c/IVA ($)", value=PRECIOS_EMPRESA_DEFAULT["A12L"], step=0.001, format="%.3f")
+        p_a20 = c_p2.number_input("Unitario A20L c/IVA ($)", value=PRECIOS_EMPRESA_DEFAULT["A20L"], step=0.001, format="%.3f")
+        p_s15 = c_p3.number_input("Unitario S1,5L c/IVA ($)", value=PRECIOS_EMPRESA_DEFAULT["S1_5L"], step=1.0, format="%.2f")
 
     precios_empresas_actuales = {
         "A12L": p_a12,
@@ -818,12 +872,14 @@ with tab5:
                 "Rendir_Productos",
                 "Dispensador_Natural",
                 "Comision",
+                "Comision_Pagada_Ef",
+                "Deuda_Comision",
                 "Viaticos",
+                "Combustible",
                 "Extras",
                 "Neto_a_Rendir",
                 "Efectivo_Caja",
                 "Transferencias",
-                "Combustible",
                 "Total_Deudas",
                 "Cobros_Efectivo_Clientes",
                 "Empresas_Total",
@@ -840,7 +896,7 @@ with tab5:
             c1, c2, c3, c4 = st.columns(4)
             c1.metric("Bruto Productos ($)", f"{df_res['Rendir_Productos'].sum():,.2f}")
             c2.metric("Comisión Total ($)", f"{df_res['Comision'].sum():,.2f}")
-            c3.metric("IVA 21% Empresas ($)", f"{df_res['Empresas_IVA_21'].sum():,.2f}")
+            c3.metric("Deuda Comisión Total ($)", f"{df_res['Deuda_Comision'].sum() if 'Deuda_Comision' in df_res.columns else 0.0:,.2f}")
             c4.metric("Total Empresas ($)", f"{df_res['Empresas_Total'].sum():,.2f}")
 
             df_iva_exp = pd.DataFrame(filas_iva, columns=cols_iva) if filas_iva else pd.DataFrame(columns=cols_iva)
