@@ -1,132 +1,354 @@
-import io
-import json
+from datetime import date
 import pandas as pd
 import streamlit as st
 import gspread
 from google.oauth2.service_account import Credentials
-from googleapiclient.discovery import build
-from googleapiclient.http import MediaIoBaseUpload
 
+# ------------------------------------------------------------------------------
+# Configuración general
+# ------------------------------------------------------------------------------
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive",
 ]
 
-st.set_page_config(page_title="Control de Repartos", layout="wide")
-st.title("Control Diario de Repartos — Sheets + Drive")
+PRODUCTOS_BASE = [
+    ("Agua 12Lts", 4500.0),
+    ("Agua 20Lts", 7500.0),
+    ("Soda 1,5", 1200.0),
+    ("Soda 650ml", 300.0),
+    ("Hielo 3kg", 1500.0),
+    ("Hielo 10Kg", 5000.0),
+]
+
+st.set_page_config(page_title="Planta de Agua — Carga Diaria", layout="wide")
+st.title("Control Diario de Repartos (Google Sheets)")
+st.caption("Creación de hojas diarias ordenadas y actualización automática del resumen mensual.")
 
 
+# ------------------------------------------------------------------------------
+# Conexión a Google Sheets usando st.secrets
+# ------------------------------------------------------------------------------
 @st.cache_resource
-def get_clients():
+def conectar_spreadsheet():
     sa_info = dict(st.secrets["gcp_service_account"])
-    # Por si la clave privada viene con \n escapados en secrets.toml
     if "private_key" in sa_info:
         sa_info["private_key"] = sa_info["private_key"].replace("\\n", "\n")
 
     creds = Credentials.from_service_account_info(sa_info, scopes=SCOPES)
     gc = gspread.authorize(creds)
-    drive_service = build("drive", "v3", credentials=creds)
-    return gc, drive_service
+    sheet_id = st.secrets["SHEET_ID"]
+    return gc.open_by_key(sheet_id)
 
 
-def append_rows_to_sheet(gc, spreadsheet_id: str, worksheet_name: str, rows: list[list]):
-    sh = gc.open_by_key(spreadsheet_id)
+def obtener_o_crear_hoja_resumen(sh):
+    nombre = "RESUMEN_MES"
+    encabezados = [
+        "Fecha",
+        "Hoja_Dia",
+        "Reparto",
+        "Personal",
+        "Rendir_Productos",
+        "Comision",
+        "Viaticos",
+        "Extras",
+        "Neto_a_Rendir",
+        "Efectivo_Caja",
+        "Transferencias",
+        "Combustible",
+        "Total_Deudas",
+        "Diferencia_Sobran_Faltan",
+    ]
     try:
-        ws = sh.worksheet(worksheet_name)
+        ws = sh.worksheet(nombre)
     except gspread.WorksheetNotFound:
-        ws = sh.add_worksheet(title=worksheet_name, rows=500, cols=20)
-    ws.append_rows(rows, value_input_option="USER_ENTERED")
+        ws = sh.add_worksheet(title=nombre, rows=100, cols=len(encabezados) + 2)
+        ws.update("A1", [encabezados], value_input_option="USER_ENTERED")
+    return ws, encabezados
 
 
-def upload_bytes_to_drive(drive_service, folder_id: str, filename: str, content: bytes, mime_type: str):
-    file_metadata = {
-        "name": filename,
-        "parents": [folder_id] if folder_id else [],
-    }
-    media = MediaIoBaseUpload(io.BytesIO(content), mimetype=mime_type, resumable=True)
-    created = (
-        drive_service.files()
-        .create(body=file_metadata, media_body=media, fields="id, name, webViewLink")
-        .execute()
+def actualizar_resumen_mes(sh, fila_dict: dict):
+    ws, encabezados = obtener_o_crear_hoja_resumen(sh)
+    registros = ws.get_all_values()
+    if not registros:
+        ws.update("A1", [encabezados], value_input_option="USER_ENTERED")
+        registros = [encabezados]
+
+    nueva_fila = [fila_dict.get(col, "") for col in encabezados]
+    clave_dia = str(fila_dict["Hoja_Dia"])
+    clave_reparto = str(fila_dict["Reparto"])
+
+    # Si ya existe el mismo día y reparto, lo actualiza; si no, lo agrega al final
+    indice_encontrado = None
+    for i, row in enumerate(registros[1:], start=2):
+        if len(row) >= 3 and row[1] == clave_dia and row[2] == clave_reparto:
+            indice_encontrado = i
+            break
+
+    if indice_encontrado is not None:
+        ws.update(f"A{indice_encontrado}", [nueva_fila], value_input_option="USER_ENTERED")
+    else:
+        ws.append_row(nueva_fila, value_input_option="USER_ENTERED")
+
+
+def crear_hoja_diaria(
+    sh,
+    fecha_dia: date,
+    reparto: str,
+    personal: str,
+    df_prod: pd.DataFrame,
+    comision_pct: float,
+    viaticos: float,
+    extras: float,
+    combustible: float,
+    efectivo_caja: float,
+    df_transf: pd.DataFrame,
+    df_deudas: pd.DataFrame,
+    df_stock: pd.DataFrame,
+    sobrescribir: bool = True,
+):
+    nombre_hoja = fecha_dia.strftime("%d%m")
+
+    try:
+        ws_existente = sh.worksheet(nombre_hoja)
+        if sobrescribir:
+            sh.del_worksheet(ws_existente)
+            ws = sh.add_worksheet(title=nombre_hoja, rows=120, cols=16)
+        else:
+            ws = ws_existente
+    except gspread.WorksheetNotFound:
+        ws = sh.add_worksheet(title=nombre_hoja, rows=120, cols=16)
+
+    # Cálculos de productos
+    df_prod = df_prod.copy()
+    df_prod["Saldo"] = (
+        df_prod["Inicial"].fillna(0)
+        + df_prod["1° Recarga"].fillna(0)
+        + df_prod["2° Recarga"].fillna(0)
+        - df_prod["Final"].fillna(0)
     )
-    return created
+    df_prod["Rendir"] = df_prod["Saldo"] * df_prod["Precio Vta"].fillna(0)
+
+    total_bruto = float(df_prod["Rendir"].sum())
+    comision_monto = round(total_bruto * (comision_pct / 100.0), 2)
+    total_gastos = round(comision_monto + viaticos + extras + combustible, 2)
+    neto_a_rendir = round(total_bruto - total_gastos, 2)
+
+    df_transf_ok = df_transf.dropna(how="all").copy()
+    total_transf = float(pd.to_numeric(df_transf_ok["Monto"], errors="coerce").fillna(0).sum()) if not df_transf_ok.empty else 0.0
+
+    df_deudas_ok = df_deudas.dropna(how="all").copy()
+    total_deudas = float(pd.to_numeric(df_deudas_ok["Deuda"], errors="coerce").fillna(0).sum()) if not df_deudas_ok.empty else 0.0
+
+    diferencia = round((efectivo_caja + total_transf) - neto_a_rendir, 2)
+
+    # Armado ordenado de la hoja diaria
+    filas = [
+        ["FECHA", str(fecha_dia), "HOJA", nombre_hoja, "REPARTO", reparto, "PERSONAL", personal],
+        [],
+        ["=== 1. RENDICION DE PRODUCTOS ==="],
+        ["Producto", "Precio Vta", "Inicial", "1° Recarga", "2° Recarga", "Final", "Saldo", "Rendir"],
+    ]
+    for _, r in df_prod.iterrows():
+        filas.append([
+            r["Producto"],
+            float(r["Precio Vta"]),
+            float(r["Inicial"]),
+            float(r["1° Recarga"]),
+            float(r["2° Recarga"]),
+            float(r["Final"]),
+            float(r["Saldo"]),
+            float(r["Rendir"]),
+        ])
+    filas.append(["TOTAL BRUTO A RENDIR", "", "", "", "", "", "", total_bruto])
+
+    filas += [
+        [],
+        ["=== 2. CAJA, GASTOS Y CONTROL ==="],
+        ["Concepto", "Monto", "Detalle"],
+        ["Comisión por venta", comision_monto, f"{comision_pct}%"],
+        ["Viáticos", viaticos, ""],
+        ["Combustible", combustible, ""],
+        ["Extras", extras, ""],
+        ["Total Gastos", total_gastos, ""],
+        ["Neto a Rendir", neto_a_rendir, "Bruto - Gastos"],
+        ["Total Efectivo en Caja", efectivo_caja, ""],
+        ["Total Transferencias", total_transf, ""],
+        ["Diferencia (Sobran + / Faltan -)", diferencia, ""],
+        [],
+        ["=== 3. TRANSFERENCIAS ==="],
+        ["Cliente / Concepto", "Monto"],
+    ]
+    if not df_transf_ok.empty:
+        for _, r in df_transf_ok.iterrows():
+            filas.append([str(r.get("Cliente", "")), float(pd.to_numeric(r.get("Monto", 0), errors="coerce") or 0)])
+    else:
+        filas.append(["Sin movimientos", 0])
+
+    filas += [
+        [],
+        ["=== 4. DEUDAS DEL DIA ==="],
+        ["Cliente", "Detalle", "Monto", "Deuda"],
+    ]
+    if not df_deudas_ok.empty:
+        for _, r in df_deudas_ok.iterrows():
+            filas.append([
+                str(r.get("Cliente", "")),
+                str(r.get("Detalle", "")),
+                float(pd.to_numeric(r.get("Monto", 0), errors="coerce") or 0),
+                float(pd.to_numeric(r.get("Deuda", 0), errors="coerce") or 0),
+            ])
+    else:
+        filas.append(["Sin deudas", "", 0, 0])
+
+    filas += [
+        [],
+        ["=== 5. VACIOS, STOCK Y PRODUCCION ==="],
+        ["Concepto", "Vacíos Recup.", "Stock Vacío", "Stock Empresa", "Dañados", "Producido"],
+    ]
+    for _, r in df_stock.iterrows():
+        filas.append([
+            str(r["Concepto"]),
+            float(pd.to_numeric(r["Vacíos Recup."], errors="coerce") or 0),
+            float(pd.to_numeric(r["Stock Vacío"], errors="coerce") or 0),
+            float(pd.to_numeric(r["Stock Empresa"], errors="coerce") or 0),
+            float(pd.to_numeric(r["Dañados"], errors="coerce") or 0),
+            float(pd.to_numeric(r["Producido"], errors="coerce") or 0),
+        ])
+
+    ws.update("A1", filas, value_input_option="USER_ENTERED")
+
+    # Actualización de la pestaña resumen
+    resumen_row = {
+        "Fecha": str(fecha_dia),
+        "Hoja_Dia": nombre_hoja,
+        "Reparto": reparto,
+        "Personal": personal,
+        "Rendir_Productos": total_bruto,
+        "Comision": comision_monto,
+        "Viaticos": viaticos,
+        "Extras": extras,
+        "Neto_a_Rendir": neto_a_rendir,
+        "Efectivo_Caja": efectivo_caja,
+        "Transferencias": total_transf,
+        "Combustible": combustible,
+        "Total_Deudas": total_deudas,
+        "Diferencia_Sobran_Faltan": diferencia,
+    }
+    actualizar_resumen_mes(sh, resumen_row)
+
+    return nombre_hoja, resumen_row
 
 
+# ------------------------------------------------------------------------------
+# Interfaz de Streamlit
+# ------------------------------------------------------------------------------
 try:
-    gc, drive_service = get_clients()
+    sh = conectar_spreadsheet()
+    st.success(f"Conectado a Google Sheets: **{sh.title}**")
 except Exception as e:
-    st.error(f"Error al inicializar credenciales desde st.secrets: {e}")
+    st.error(f"Error al conectar con Google Sheets: {e}")
     st.stop()
 
-spreadsheet_id = st.secrets.get("spreadsheet_id", "")
-drive_folder_id = st.secrets.get("drive_folder_id", "")
-worksheet_name = st.text_input("Nombre de pestaña en Google Sheets", value="Registros_Diarios")
+with st.sidebar:
+    st.header("Datos de la hoja diaria")
+    fecha_dia = st.date_input("Fecha", value=date.today())
+    reparto = st.selectbox("Reparto / Sector", ["REPARTO 1", "Reparto 2", "R3", "Los Lapachos / Coaties"])
+    personal = st.text_input("Personal", value="GABY")
+    sobrescribir = st.checkbox("Si la hoja DDMM ya existe, reemplazarla", value=True)
+    st.divider()
+    st.write("**Pestañas actuales:**")
+    hojas_actuales = [w.title for w in sh.worksheets()]
+    st.caption(", ".join(hojas_actuales) if hojas_actuales else "Sin pestañas aún")
 
-# Opción A: importar una hoja de un Excel (ej. SEPTIEMBRE_2026.xlsx) para revisar o respaldar
-uploaded_xlsx = st.file_uploader("Importar Excel diario/mensual (opcional)", type=["xlsx"])
-if uploaded_xlsx is not None:
-    xls = pd.ExcelFile(uploaded_xlsx)
-    hoja = st.selectbox("Seleccioná la hoja (ej. 0109, 0209...)", xls.sheet_names)
-    df_raw = pd.read_excel(uploaded_xlsx, sheet_name=hoja)
-    st.subheader(f"Vista previa — Hoja {hoja}")
-    st.dataframe(df_raw.dropna(how="all"), use_container_width=True)
+tab1, tab2, tab3, tab4 = st.tabs([
+    "1. Rendición de Productos",
+    "2. Caja y Gastos",
+    "3. Transferencias y Deudas",
+    "4. Stock, Vacíos y Guardar",
+])
 
-# Opción B: carga rápida de un movimiento / cierre diario hacia tu tabla en Sheets y respaldo en Drive
-st.subheader("Nuevo registro para guardar")
-with st.form("form_registro"):
-    col1, col2, col3, col4 = st.columns(4)
-    fecha = col1.date_input("Fecha")
-    reparto = col2.selectbox("Reparto / Sector", ["REPARTO 1", "Reparto 2", "R3", "Los Lapachos / Coaties"])
-    personal = col3.text_input("Personal", value="GABY")
-    efectivo = col4.number_input("Total Efectivo ($)", min_value=0.0, step=100.0)
+with tab1:
+    st.subheader("Carga de mercadería y recargas")
+    df_init_prod = pd.DataFrame([
+        {
+            "Producto": prod,
+            "Precio Vta": precio,
+            "Inicial": 0,
+            "1° Recarga": 0,
+            "2° Recarga": 0,
+            "Final": 0,
+        }
+        for prod, precio in PRODUCTOS_BASE
+    ])
+    df_prod = st.data_editor(df_init_prod, use_container_width=True, num_rows="dynamic", key="ed_prod")
 
-    col5, col6, col7 = st.columns(3)
-    transferencias = col5.number_input("Total Transferencias ($)", min_value=0.0, step=100.0)
-    gastos = col6.number_input("Gastos / Viáticos / Combustible ($)", min_value=0.0, step=100.0)
-    observaciones = col7.text_input("Observaciones / Deudas / Notas")
+    preview = df_prod.copy()
+    preview["Saldo"] = (
+        preview["Inicial"].fillna(0)
+        + preview["1° Recarga"].fillna(0)
+        + preview["2° Recarga"].fillna(0)
+        - preview["Final"].fillna(0)
+    )
+    preview["Rendir"] = preview["Saldo"] * preview["Precio Vta"].fillna(0)
+    st.metric("Total Bruto a Rendir ($)", f"{preview['Rendir'].sum():,.2f}")
 
-    guardar = st.form_submit_button("Guardar en Google Sheets y Drive")
+with tab2:
+    st.subheader("Gastos y control de caja")
+    c1, c2, c3, c4 = st.columns(4)
+    comision_pct = c1.number_input("Comisión (%)", min_value=0.0, max_value=100.0, value=20.0, step=1.0)
+    viaticos = c2.number_input("Viáticos ($)", min_value=0.0, value=7500.0, step=500.0)
+    combustible = c3.number_input("Combustible ($)", min_value=0.0, value=0.0, step=1000.0)
+    extras = c4.number_input("Extras ($)", min_value=0.0, value=0.0, step=500.0)
 
-if guardar:
-    if not spreadsheet_id:
-        st.warning("Configurá `spreadsheet_id` en `st.secrets` para guardar en la tabla.")
-    else:
-        fila = [
-            str(fecha),
-            reparto,
-            personal,
-            efectivo,
-            transferencias,
-            gastos,
-            efectivo + transferencias - gastos,
-            observaciones,
-        ]
-        append_rows_to_sheet(gc, spreadsheet_id, worksheet_name, [fila])
-        st.success("Registro guardado en Google Sheets.")
+    efectivo_caja = st.number_input("Total Efectivo en Caja ($)", min_value=0.0, value=0.0, step=1000.0)
 
-        if drive_folder_id:
-            df_export = pd.DataFrame(
-                [fila],
-                columns=[
-                    "Fecha",
-                    "Reparto",
-                    "Personal",
-                    "Efectivo",
-                    "Transferencias",
-                    "Gastos",
-                    "Neto",
-                    "Observaciones",
-                ],
+with tab3:
+    col_t, col_d = st.columns(2)
+    with col_t:
+        st.subheader("Transferencias")
+        df_transf = st.data_editor(
+            pd.DataFrame([{"Cliente": "", "Monto": 0.0}]),
+            use_container_width=True,
+            num_rows="dynamic",
+            key="ed_transf",
+        )
+    with col_d:
+        st.subheader("Deudas")
+        df_deudas = st.data_editor(
+            pd.DataFrame([{"Cliente": "", "Detalle": "", "Monto": 0.0, "Deuda": 0.0}]),
+            use_container_width=True,
+            num_rows="dynamic",
+            key="ed_deudas",
+        )
+
+with tab4:
+    st.subheader("Vacíos, stock y producción")
+    df_stock_init = pd.DataFrame([
+        {"Concepto": "Bidones 12L", "Vacíos Recup.": 0, "Stock Vacío": 0, "Stock Empresa": 0, "Dañados": 0, "Producido": 0},
+        {"Concepto": "Bidones 20L", "Vacíos Recup.": 0, "Stock Vacío": 0, "Stock Empresa": 0, "Dañados": 0, "Producido": 0},
+        {"Concepto": "Sifones 1,5L", "Vacíos Recup.": 0, "Stock Vacío": 0, "Stock Empresa": 0, "Dañados": 0, "Producido": 0},
+    ])
+    df_stock = st.data_editor(df_stock_init, use_container_width=True, num_rows="dynamic", key="ed_stock")
+
+    st.divider()
+    if st.button("Crear / Guardar hoja diaria en Google Sheets", type="primary", use_container_width=True):
+        with st.spinner("Creando hoja ordenada y actualizando RESUMEN_MES..."):
+            nombre_hoja, resumen = crear_hoja_diaria(
+                sh=sh,
+                fecha_dia=fecha_dia,
+                reparto=reparto,
+                personal=personal,
+                df_prod=df_prod,
+                comision_pct=comision_pct,
+                viaticos=viaticos,
+                extras=extras,
+                combustible=combustible,
+                efectivo_caja=efectivo_caja,
+                df_transf=df_transf,
+                df_deudas=df_deudas,
+                df_stock=df_stock,
+                sobrescribir=sobrescribir,
             )
-            buf = io.BytesIO()
-            with pd.ExcelWriter(buf, engine="openpyxl") as writer:
-                df_export.to_excel(writer, index=False, sheet_name="Registro")
-            nombre_archivo = f"registro_{reparto.replace(' ', '_')}_{fecha}.xlsx"
-            res_drive = upload_bytes_to_drive(
-                drive_service,
-                drive_folder_id,
-                nombre_archivo,
-                buf.getvalue(),
-                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            )
-            st.success(f"Respaldo subido a Drive: {res_drive.get('name')}")
+        st.success(f"¡Listo! Se creó/actualizó la hoja **{nombre_hoja}** y se registró en **RESUMEN_MES**.")
+        st.json(resumen)
