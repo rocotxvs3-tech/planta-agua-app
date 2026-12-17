@@ -1,3 +1,4 @@
+import io
 from datetime import date
 import pandas as pd
 import streamlit as st
@@ -22,8 +23,8 @@ PRODUCTOS_BASE = [
 ]
 
 st.set_page_config(page_title="Planta de Agua — Carga Diaria", layout="wide")
-st.title("Control Diario de Repartos (Google Sheets)")
-st.caption("Creación de hojas diarias ordenadas y actualización automática del resumen mensual.")
+st.title("Control Diario de Repartos y Cierre Contable")
+st.caption("Carga diaria en Google Sheets + descarga mensual ordenada para la contadora.")
 
 
 # ------------------------------------------------------------------------------
@@ -57,12 +58,26 @@ def obtener_o_crear_hoja_resumen(sh):
         "Transferencias",
         "Combustible",
         "Total_Deudas",
+        "Facturacion_Total",
+        "Facturacion_Neto",
+        "Facturacion_IVA_21",
         "Diferencia_Sobran_Faltan",
     ]
     try:
         ws = sh.worksheet(nombre)
     except gspread.WorksheetNotFound:
-        ws = sh.add_worksheet(title=nombre, rows=100, cols=len(encabezados) + 2)
+        ws = sh.add_worksheet(title=nombre, rows=120, cols=len(encabezados) + 2)
+        ws.update("A1", [encabezados], value_input_option="USER_ENTERED")
+    return ws, encabezados
+
+
+def obtener_o_crear_hoja_iva(sh):
+    nombre = "FACTURACION_IVA"
+    encabezados = ["Fecha", "Hoja_Dia", "Cliente", "A12L", "A20L", "S1_5L", "S650ml", "Total", "Monto_Neto", "IVA_21"]
+    try:
+        ws = sh.worksheet(nombre)
+    except gspread.WorksheetNotFound:
+        ws = sh.add_worksheet(title=nombre, rows=200, cols=len(encabezados) + 2)
         ws.update("A1", [encabezados], value_input_option="USER_ENTERED")
     return ws, encabezados
 
@@ -78,7 +93,6 @@ def actualizar_resumen_mes(sh, fila_dict: dict):
     clave_dia = str(fila_dict["Hoja_Dia"])
     clave_reparto = str(fila_dict["Reparto"])
 
-    # Si ya existe el mismo día y reparto, lo actualiza; si no, lo agrega al final
     indice_encontrado = None
     for i, row in enumerate(registros[1:], start=2):
         if len(row) >= 3 and row[1] == clave_dia and row[2] == clave_reparto:
@@ -89,6 +103,37 @@ def actualizar_resumen_mes(sh, fila_dict: dict):
         ws.update(f"A{indice_encontrado}", [nueva_fila], value_input_option="USER_ENTERED")
     else:
         ws.append_row(nueva_fila, value_input_option="USER_ENTERED")
+
+
+def registrar_facturacion_iva(sh, fecha_dia: date, nombre_hoja: str, df_iva: pd.DataFrame):
+    if df_iva.empty:
+        return
+    ws, encabezados = obtener_o_crear_hoja_iva(sh)
+    if not ws.get_all_values():
+        ws.update("A1", [encabezados], value_input_option="USER_ENTERED")
+
+    filas_nuevas = []
+    for _, r in df_iva.iterrows():
+        cliente = str(r.get("Cliente", "")).strip()
+        total = float(pd.to_numeric(r.get("Total", 0), errors="coerce") or 0)
+        if not cliente and total == 0:
+            continue
+        neto = round(total / 1.21, 2)
+        iva = round(total - neto, 2)
+        filas_nuevas.append([
+            str(fecha_dia),
+            nombre_hoja,
+            cliente,
+            float(pd.to_numeric(r.get("A12L", 0), errors="coerce") or 0),
+            float(pd.to_numeric(r.get("A20L", 0), errors="coerce") or 0),
+            float(pd.to_numeric(r.get("S1_5L", 0), errors="coerce") or 0),
+            float(pd.to_numeric(r.get("S650ml", 0), errors="coerce") or 0),
+            total,
+            neto,
+            iva,
+        ])
+    if filas_nuevas:
+        ws.append_rows(filas_nuevas, value_input_option="USER_ENTERED")
 
 
 def crear_hoja_diaria(
@@ -105,6 +150,7 @@ def crear_hoja_diaria(
     df_transf: pd.DataFrame,
     df_deudas: pd.DataFrame,
     df_stock: pd.DataFrame,
+    df_iva: pd.DataFrame,
     sobrescribir: bool = True,
 ):
     nombre_hoja = fecha_dia.strftime("%d%m")
@@ -113,11 +159,11 @@ def crear_hoja_diaria(
         ws_existente = sh.worksheet(nombre_hoja)
         if sobrescribir:
             sh.del_worksheet(ws_existente)
-            ws = sh.add_worksheet(title=nombre_hoja, rows=120, cols=16)
+            ws = sh.add_worksheet(title=nombre_hoja, rows=140, cols=16)
         else:
             ws = ws_existente
     except gspread.WorksheetNotFound:
-        ws = sh.add_worksheet(title=nombre_hoja, rows=120, cols=16)
+        ws = sh.add_worksheet(title=nombre_hoja, rows=140, cols=16)
 
     # Cálculos de productos
     df_prod = df_prod.copy()
@@ -139,6 +185,11 @@ def crear_hoja_diaria(
 
     df_deudas_ok = df_deudas.dropna(how="all").copy()
     total_deudas = float(pd.to_numeric(df_deudas_ok["Deuda"], errors="coerce").fillna(0).sum()) if not df_deudas_ok.empty else 0.0
+
+    df_iva_ok = df_iva.dropna(how="all").copy()
+    fact_total = float(pd.to_numeric(df_iva_ok["Total"], errors="coerce").fillna(0).sum()) if not df_iva_ok.empty else 0.0
+    fact_neto = round(fact_total / 1.21, 2)
+    fact_iva = round(fact_total - fact_neto, 2)
 
     diferencia = round((efectivo_caja + total_transf) - neto_a_rendir, 2)
 
@@ -216,9 +267,35 @@ def crear_hoja_diaria(
             float(pd.to_numeric(r["Producido"], errors="coerce") or 0),
         ])
 
+    filas += [
+        [],
+        ["=== 6. FACTURACION A (IVA 21%) ==="],
+        ["Cliente", "A12L", "A20L", "S1.5L", "S650ml", "Total", "Monto Neto", "IVA 21%"],
+    ]
+    if not df_iva_ok.empty and fact_total > 0:
+        for _, r in df_iva_ok.iterrows():
+            tot = float(pd.to_numeric(r.get("Total", 0), errors="coerce") or 0)
+            if tot == 0 and not str(r.get("Cliente", "")).strip():
+                continue
+            net = round(tot / 1.21, 2)
+            iva_v = round(tot - net, 2)
+            filas.append([
+                str(r.get("Cliente", "")),
+                float(pd.to_numeric(r.get("A12L", 0), errors="coerce") or 0),
+                float(pd.to_numeric(r.get("A20L", 0), errors="coerce") or 0),
+                float(pd.to_numeric(r.get("S1_5L", 0), errors="coerce") or 0),
+                float(pd.to_numeric(r.get("S650ml", 0), errors="coerce") or 0),
+                tot,
+                net,
+                iva_v,
+            ])
+        filas.append(["TOTAL FACTURACION A", "", "", "", "", fact_total, fact_neto, fact_iva])
+    else:
+        filas.append(["Sin facturas A", 0, 0, 0, 0, 0, 0, 0])
+
     ws.update("A1", filas, value_input_option="USER_ENTERED")
 
-    # Actualización de la pestaña resumen
+    # Actualización de las pestañas acumuladas del mes
     resumen_row = {
         "Fecha": str(fecha_dia),
         "Hoja_Dia": nombre_hoja,
@@ -233,9 +310,13 @@ def crear_hoja_diaria(
         "Transferencias": total_transf,
         "Combustible": combustible,
         "Total_Deudas": total_deudas,
+        "Facturacion_Total": fact_total,
+        "Facturacion_Neto": fact_neto,
+        "Facturacion_IVA_21": fact_iva,
         "Diferencia_Sobran_Faltan": diferencia,
     }
     actualizar_resumen_mes(sh, resumen_row)
+    registrar_facturacion_iva(sh, fecha_dia, nombre_hoja, df_iva_ok)
 
     return nombre_hoja, resumen_row
 
@@ -261,11 +342,12 @@ with st.sidebar:
     hojas_actuales = [w.title for w in sh.worksheets()]
     st.caption(", ".join(hojas_actuales) if hojas_actuales else "Sin pestañas aún")
 
-tab1, tab2, tab3, tab4 = st.tabs([
+tab1, tab2, tab3, tab4, tab5 = st.tabs([
     "1. Rendición de Productos",
     "2. Caja y Gastos",
     "3. Transferencias y Deudas",
-    "4. Stock, Vacíos y Guardar",
+    "4. Stock, IVA y Guardar",
+    "5. Cierre / Contadora",
 ])
 
 with tab1:
@@ -331,9 +413,19 @@ with tab4:
     ])
     df_stock = st.data_editor(df_stock_init, use_container_width=True, num_rows="dynamic", key="ed_stock")
 
+    st.subheader("Facturación A / IVA 21% (ej. Los Lapachos / Los Coaties)")
+    df_iva_init = pd.DataFrame([
+        {"Cliente": "LOS LAPACHOS", "A12L": 0, "A20L": 0, "S1_5L": 0, "S650ml": 0, "Total": 0.0}
+    ])
+    df_iva = st.data_editor(df_iva_init, use_container_width=True, num_rows="dynamic", key="ed_iva")
+
+    tot_iva_prev = float(pd.to_numeric(df_iva["Total"], errors="coerce").fillna(0).sum())
+    neto_prev = round(tot_iva_prev / 1.21, 2)
+    st.caption(f"Cálculo rápido — **Neto:** ${neto_prev:,.2f} | **IVA 21%:** ${tot_iva_prev - neto_prev:,.2f}")
+
     st.divider()
     if st.button("Crear / Guardar hoja diaria en Google Sheets", type="primary", use_container_width=True):
-        with st.spinner("Creando hoja ordenada y actualizando RESUMEN_MES..."):
+        with st.spinner("Creando hoja ordenada y actualizando RESUMEN_MES y FACTURACION_IVA..."):
             nombre_hoja, resumen = crear_hoja_diaria(
                 sh=sh,
                 fecha_dia=fecha_dia,
@@ -348,7 +440,73 @@ with tab4:
                 df_transf=df_transf,
                 df_deudas=df_deudas,
                 df_stock=df_stock,
+                df_iva=df_iva,
                 sobrescribir=sobrescribir,
             )
-        st.success(f"¡Listo! Se creó/actualizó la hoja **{nombre_hoja}** y se registró en **RESUMEN_MES**.")
+        st.success(f"¡Listo! Se creó/actualizó la hoja **{nombre_hoja}**, **RESUMEN_MES** y **FACTURACION_IVA**.")
         st.json(resumen)
+
+with tab5:
+    st.subheader("Cierre mensual para la contadora")
+    st.caption("Controlá los totales acumulados del mes y descargá el Excel ordenado listo para enviar.")
+
+    try:
+        ws_res, _ = obtener_o_crear_hoja_resumen(sh)
+        datos_res = ws_res.get_all_values()
+
+        ws_iva, _ = obtener_o_crear_hoja_iva(sh)
+        datos_iva = ws_iva.get_all_values()
+
+        if len(datos_res) > 1:
+            df_res = pd.DataFrame(datos_res[1:], columns=datos_res[0])
+            cols_num = [
+                "Rendir_Productos",
+                "Comision",
+                "Viaticos",
+                "Extras",
+                "Neto_a_Rendir",
+                "Efectivo_Caja",
+                "Transferencias",
+                "Combustible",
+                "Total_Deudas",
+                "Facturacion_Total",
+                "Facturacion_Neto",
+                "Facturacion_IVA_21",
+                "Diferencia_Sobran_Faltan",
+            ]
+            for c in cols_num:
+                if c in df_res.columns:
+                    df_res[c] = pd.to_numeric(df_res[c], errors="coerce").fillna(0.0)
+
+            st.dataframe(df_res, use_container_width=True)
+
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("Bruto Productos ($)", f"{df_res['Rendir_Productos'].sum():,.2f}")
+            c2.metric("Neto a Rendir ($)", f"{df_res['Neto_a_Rendir'].sum():,.2f}")
+            c3.metric("Transferencias ($)", f"{df_res['Transferencias'].sum():,.2f}")
+            c4.metric("IVA 21% Acumulado ($)", f"{df_res['Facturacion_IVA_21'].sum():,.2f}")
+
+            df_iva_exp = pd.DataFrame(datos_iva[1:], columns=datos_iva[0]) if len(datos_iva) > 1 else pd.DataFrame(columns=["Fecha", "Hoja_Dia", "Cliente", "A12L", "A20L", "S1_5L", "S650ml", "Total", "Monto_Neto", "IVA_21"])
+
+            buffer = io.BytesIO()
+            with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+                df_res.to_excel(writer, index=False, sheet_name="Resumen_Mensual")
+                df_iva_exp.to_excel(writer, index=False, sheet_name="Facturacion_IVA")
+
+                cols_existentes = [c for c in cols_num if c in df_res.columns]
+                totales = df_res[cols_existentes].sum().reset_index()
+                totales.columns = ["Concepto", "Total_Mes"]
+                totales.to_excel(writer, index=False, sheet_name="Totales_Control")
+
+            st.download_button(
+                label="Descargar Excel ordenado para la Contadora",
+                data=buffer.getvalue(),
+                file_name=f"cierre_mensual_{date.today().strftime('%m_%Y')}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                type="primary",
+                use_container_width=True,
+            )
+        else:
+            st.info("Todavía no hay días cargados en `RESUMEN_MES`. Cargá el primer día desde las pestañas 1 a 4.")
+    except Exception as e:
+        st.error(f"Error al leer los datos de cierre: {e}")
