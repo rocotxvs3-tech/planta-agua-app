@@ -1,4 +1,5 @@
 import io
+import math
 from datetime import date
 import pandas as pd
 import streamlit as st
@@ -25,14 +26,14 @@ PRODUCTOS_BASE = [
 
 DENOMINACIONES_BILLETES = [20000, 10000, 2000, 1000, 500, 200, 100, 50]
 
-# Precios netos de referencia para empresas (Los Lapachos / Los Coaties)
+# Valores unitarios de referencia para empresas (dan el Total con IVA incluido)
 PRECIOS_EMPRESA_DEFAULT = {
     "A12L": 3719.009,
     "A20L": 6198.348,
-    "S1_5L": 991.736,
-    "S650ml": 247.934,
-    "H3kg": 1239.669,
-    "H10kg": 4132.231,
+    "S1_5L": 1200.0,
+    "S650ml": 300.0,
+    "H3kg": 1500.0,
+    "H10kg": 5000.0,
 }
 
 ENCABEZADOS_RESUMEN = [
@@ -73,7 +74,31 @@ ENCABEZADOS_IVA = [
 
 st.set_page_config(page_title="Planta de Agua — Carga Diaria", layout="wide")
 st.title("Control Diario de Repartos y Cierre Contable")
-st.caption("Carga diaria en Google Sheets, comisión sobre neto de empresas (sin IVA 21%) y cierre mensual para la contadora.")
+st.caption("Carga diaria en Google Sheets, comisión sobre total de empresas c/ IVA y cierre mensual para la contadora.")
+
+
+# ------------------------------------------------------------------------------
+# Sanitización para evitar InvalidJSONError (NaN / Inf) en Google Sheets
+# ------------------------------------------------------------------------------
+def limpiar_valor(val):
+    if val is None or pd.isna(val):
+        return ""
+    if hasattr(val, "item"):
+        val = val.item()
+    if isinstance(val, float) and (math.isnan(val) or math.isinf(val)):
+        return ""
+    return val
+
+
+def limpiar_para_sheets(filas):
+    return [[limpiar_valor(cell) for cell in fila] for fila in filas]
+
+
+def num_seguro(val, default=0.0) -> float:
+    n = pd.to_numeric(val, errors="coerce")
+    if pd.isna(n) or math.isinf(float(n)):
+        return float(default)
+    return float(n)
 
 
 # ------------------------------------------------------------------------------
@@ -92,17 +117,20 @@ def conectar_spreadsheet():
 
 
 @st.cache_data(ttl=60, show_spinner=False)
-def leer_tabla_cacheada(_sh, nombre_pestana: str, encabezados_defecto: list[str], _refresh_token: int):
+def leer_tabla_cacheada(_sh, nombre_pestana: str, encabezados_defecto: list[str], crear_si_no_existe: bool, _refresh_token: int):
     try:
         ws = _sh.worksheet(nombre_pestana)
     except gspread.WorksheetNotFound:
-        ws = _sh.add_worksheet(title=nombre_pestana, rows=150, cols=len(encabezados_defecto) + 2)
-        ws.update("A1", [encabezados_defecto], value_input_option="USER_ENTERED")
+        if not crear_si_no_existe:
+            return encabezados_defecto, []
+        ws = _sh.add_worksheet(title=nombre_pestana, rows=150, cols=max(10, len(encabezados_defecto) + 2))
+        ws.update("A1", limpiar_para_sheets([encabezados_defecto]), value_input_option="USER_ENTERED")
         return encabezados_defecto, []
 
     valores = ws.get_all_values()
     if not valores:
-        ws.update("A1", [encabezados_defecto], value_input_option="USER_ENTERED")
+        if crear_si_no_existe:
+            ws.update("A1", limpiar_para_sheets([encabezados_defecto]), value_input_option="USER_ENTERED")
         return encabezados_defecto, []
     return valores[0], valores[1:]
 
@@ -118,7 +146,7 @@ def obtener_o_crear_hoja_resumen(sh):
         ws = sh.worksheet(nombre)
     except gspread.WorksheetNotFound:
         ws = sh.add_worksheet(title=nombre, rows=120, cols=len(ENCABEZADOS_RESUMEN) + 2)
-        ws.update("A1", [ENCABEZADOS_RESUMEN], value_input_option="USER_ENTERED")
+        ws.update("A1", limpiar_para_sheets([ENCABEZADOS_RESUMEN]), value_input_option="USER_ENTERED")
     return ws, ENCABEZADOS_RESUMEN
 
 
@@ -128,8 +156,56 @@ def obtener_o_crear_hoja_iva(sh):
         ws = sh.worksheet(nombre)
     except gspread.WorksheetNotFound:
         ws = sh.add_worksheet(title=nombre, rows=250, cols=len(ENCABEZADOS_IVA) + 2)
-        ws.update("A1", [ENCABEZADOS_IVA], value_input_option="USER_ENTERED")
+        ws.update("A1", limpiar_para_sheets([ENCABEZADOS_IVA]), value_input_option="USER_ENTERED")
     return ws, ENCABEZADOS_IVA
+
+
+def cargar_movimientos_externos(sh, nombre_pestana_ext: str, fecha_dia: date, refresh_token: int):
+    """Lee una pestaña alimentada por otro programa dentro del mismo Google Sheets."""
+    if not nombre_pestana_ext.strip():
+        return pd.DataFrame(), pd.DataFrame()
+
+    cols, filas = leer_tabla_cacheada(sh, nombre_pestana_ext.strip(), [], False, refresh_token)
+    if not filas or not cols:
+        return pd.DataFrame(), pd.DataFrame()
+
+    df_ext = pd.DataFrame(filas, columns=cols)
+    df_ext.columns = [str(c).strip() for c in df_ext.columns]
+
+    col_fecha = next((c for c in df_ext.columns if c.lower() == "fecha"), None)
+    if col_fecha:
+        f_str = str(fecha_dia)
+        f_ddmm = fecha_dia.strftime("%d%m")
+        f_dmy = fecha_dia.strftime("%d/%m/%Y")
+        mask = df_ext[col_fecha].astype(str).str.strip().isin([f_str, f_ddmm, f_dmy])
+        if mask.any():
+            df_ext = df_ext[mask].copy()
+
+    col_tipo = next((c for c in df_ext.columns if c.lower() in ["tipo", "medio", "categoria", "concepto"]), None)
+    col_cli = next((c for c in df_ext.columns if c.lower() in ["cliente", "nombre", "detalle"]), None)
+    col_monto = next((c for c in df_ext.columns if c.lower() in ["monto", "importe", "total", "monto_efectivo"]), None)
+
+    transf_rows = []
+    cli_ef_rows = []
+
+    for _, r in df_ext.iterrows():
+        tipo_val = str(r[col_tipo]).strip().lower() if col_tipo else ""
+        cli_val = str(r[col_cli]).strip() if col_cli else ""
+        monto_val = num_seguro(r[col_monto], 0.0) if col_monto else 0.0
+
+        if "transf" in tipo_val:
+            transf_rows.append({"Cliente": cli_val or "Transferencia externa", "Monto": monto_val})
+        else:
+            cli_ef_rows.append({
+                "Cliente": cli_val or "Cliente efectivo externo",
+                "A12L": num_seguro(r.get("A12L", 0), 0.0),
+                "A20L": num_seguro(r.get("A20L", 0), 0.0),
+                "S1_5L": num_seguro(r.get("S1_5L", 0), 0.0),
+                "S650ml": num_seguro(r.get("S650ml", 0), 0.0),
+                "Monto_Efectivo": monto_val,
+            })
+
+    return pd.DataFrame(transf_rows), pd.DataFrame(cli_ef_rows)
 
 
 def calcular_billetes(df_billetes: pd.DataFrame) -> tuple[pd.DataFrame, float]:
@@ -141,7 +217,8 @@ def calcular_billetes(df_billetes: pd.DataFrame) -> tuple[pd.DataFrame, float]:
     return df_b, total_billetes
 
 
-def calcular_filas_empresas(df_emp: pd.DataFrame, precios_netos: dict) -> pd.DataFrame:
+def calcular_filas_empresas(df_emp: pd.DataFrame, precios_empresas: dict) -> pd.DataFrame:
+    """Los precios unitarios de empresa expresan el Total con IVA; Neto = Total / 1.21."""
     if df_emp is None or df_emp.empty:
         return pd.DataFrame(
             columns=["Empresa", "A12L", "A20L", "S1_5L", "S650ml", "H3kg", "H10kg", "Monto_Neto", "IVA_21", "Total"]
@@ -150,27 +227,27 @@ def calcular_filas_empresas(df_emp: pd.DataFrame, precios_netos: dict) -> pd.Dat
     filas = []
     for _, r in df_emp.iterrows():
         empresa = str(r.get("Empresa", "")).strip()
-        a12 = float(pd.to_numeric(r.get("A12L", 0), errors="coerce") or 0)
-        a20 = float(pd.to_numeric(r.get("A20L", 0), errors="coerce") or 0)
-        s15 = float(pd.to_numeric(r.get("S1_5L", 0), errors="coerce") or 0)
-        s650 = float(pd.to_numeric(r.get("S650ml", 0), errors="coerce") or 0)
-        h3 = float(pd.to_numeric(r.get("H3kg", 0), errors="coerce") or 0)
-        h10 = float(pd.to_numeric(r.get("H10kg", 0), errors="coerce") or 0)
-        total_manual = float(pd.to_numeric(r.get("Total", 0), errors="coerce") or 0)
+        a12 = num_seguro(r.get("A12L", 0), 0.0)
+        a20 = num_seguro(r.get("A20L", 0), 0.0)
+        s15 = num_seguro(r.get("S1_5L", 0), 0.0)
+        s650 = num_seguro(r.get("S650ml", 0), 0.0)
+        h3 = num_seguro(r.get("H3kg", 0), 0.0)
+        h10 = num_seguro(r.get("H10kg", 0), 0.0)
+        total_manual = num_seguro(r.get("Total", 0), 0.0)
 
-        neto_cant = (
-            a12 * precios_netos["A12L"]
-            + a20 * precios_netos["A20L"]
-            + s15 * precios_netos["S1_5L"]
-            + s650 * precios_netos["S650ml"]
-            + h3 * precios_netos["H3kg"]
-            + h10 * precios_netos["H10kg"]
+        total_cant = (
+            a12 * precios_empresas["A12L"]
+            + a20 * precios_empresas["A20L"]
+            + s15 * precios_empresas["S1_5L"]
+            + s650 * precios_empresas["S650ml"]
+            + h3 * precios_empresas["H3kg"]
+            + h10 * precios_empresas["H10kg"]
         )
 
-        if neto_cant > 0:
-            monto_neto = round(neto_cant, 2)
-            iva_21 = round(monto_neto * 0.21, 2)
-            total = round(monto_neto + iva_21, 2)
+        if total_cant > 0:
+            total = round(total_cant, 2)
+            monto_neto = round(total / 1.21, 2)
+            iva_21 = round(total - monto_neto, 2)
         elif total_manual > 0:
             total = round(total_manual, 2)
             monto_neto = round(total / 1.21, 2)
@@ -203,10 +280,10 @@ def actualizar_resumen_mes(sh, fila_dict: dict):
     ws, encabezados = obtener_o_crear_hoja_resumen(sh)
     registros = ws.get_all_values()
     if not registros:
-        ws.update("A1", [encabezados], value_input_option="USER_ENTERED")
+        ws.update("A1", limpiar_para_sheets([encabezados]), value_input_option="USER_ENTERED")
         registros = [encabezados]
 
-    nueva_fila = [fila_dict.get(col, "") for col in encabezados]
+    nueva_fila = limpiar_para_sheets([[fila_dict.get(col, "") for col in encabezados]])[0]
     clave_dia = str(fila_dict["Hoja_Dia"])
     clave_reparto = str(fila_dict["Reparto"])
 
@@ -227,7 +304,7 @@ def registrar_facturacion_iva(sh, fecha_dia: date, nombre_hoja: str, df_emp_calc
         return
     ws, encabezados = obtener_o_crear_hoja_iva(sh)
     if not ws.get_all_values():
-        ws.update("A1", [encabezados], value_input_option="USER_ENTERED")
+        ws.update("A1", limpiar_para_sheets([encabezados]), value_input_option="USER_ENTERED")
 
     filas_nuevas = []
     for _, r in df_emp_calc.iterrows():
@@ -235,18 +312,18 @@ def registrar_facturacion_iva(sh, fecha_dia: date, nombre_hoja: str, df_emp_calc
             str(fecha_dia),
             nombre_hoja,
             str(r["Empresa"]),
-            float(r["A12L"]),
-            float(r["A20L"]),
-            float(r["S1_5L"]),
-            float(r["S650ml"]),
-            float(r["H3kg"]),
-            float(r["H10kg"]),
-            float(r["Monto_Neto"]),
-            float(r["IVA_21"]),
-            float(r["Total"]),
+            num_seguro(r["A12L"]),
+            num_seguro(r["A20L"]),
+            num_seguro(r["S1_5L"]),
+            num_seguro(r["S650ml"]),
+            num_seguro(r["H3kg"]),
+            num_seguro(r["H10kg"]),
+            num_seguro(r["Monto_Neto"]),
+            num_seguro(r["IVA_21"]),
+            num_seguro(r["Total"]),
         ])
     if filas_nuevas:
-        ws.append_rows(filas_nuevas, value_input_option="USER_ENTERED")
+        ws.append_rows(limpiar_para_sheets(filas_nuevas), value_input_option="USER_ENTERED")
 
 
 def crear_hoja_diaria(
@@ -282,72 +359,76 @@ def crear_hoja_diaria(
     except gspread.WorksheetNotFound:
         ws = sh.add_worksheet(title=nombre_hoja, rows=170, cols=16)
 
-    # Cálculos de productos (precio de lista)
-    df_prod = df_prod.copy()
-    df_prod["Saldo"] = (
-        df_prod["Inicial"].fillna(0)
-        + df_prod["1° Recarga"].fillna(0)
-        + df_prod["2° Recarga"].fillna(0)
-        - df_prod["Final"].fillna(0)
-    )
-    df_prod["Rendir"] = df_prod["Saldo"] * df_prod["Precio Vta"].fillna(0)
+    df_p = df_prod.copy()
+    df_p["Precio Vta"] = pd.to_numeric(df_p["Precio Vta"], errors="coerce").fillna(0.0)
+    df_p["Inicial"] = pd.to_numeric(df_p["Inicial"], errors="coerce").fillna(0.0)
+    df_p["1° Recarga"] = pd.to_numeric(df_p["1° Recarga"], errors="coerce").fillna(0.0)
+    df_p["2° Recarga"] = pd.to_numeric(df_p["2° Recarga"], errors="coerce").fillna(0.0)
+    df_p["Final"] = pd.to_numeric(df_p["Final"], errors="coerce").fillna(0.0)
+    df_p["Saldo"] = df_p["Inicial"] + df_p["1° Recarga"] + df_p["2° Recarga"] - df_p["Final"]
+    df_p["Rendir"] = df_p["Saldo"] * df_p["Precio Vta"]
 
-    total_bruto = float(df_prod["Rendir"].sum())
-    emp_total = float(df_emp_calc["Total"].sum()) if not df_emp_calc.empty else 0.0
-    emp_neto = float(df_emp_calc["Monto_Neto"].sum()) if not df_emp_calc.empty else 0.0
-    emp_iva = float(df_emp_calc["IVA_21"].sum()) if not df_emp_calc.empty else 0.0
+    total_bruto = round(num_seguro(df_p["Rendir"].sum()), 2)
+    emp_total = round(num_seguro(df_emp_calc["Total"].sum()), 2) if not df_emp_calc.empty else 0.0
+    emp_neto = round(num_seguro(df_emp_calc["Monto_Neto"].sum()), 2) if not df_emp_calc.empty else 0.0
+    emp_iva = round(num_seguro(df_emp_calc["IVA_21"].sum()), 2) if not df_emp_calc.empty else 0.0
 
-    # Comisión calculada sobre Productos + NETO de Empresas (SIN el 21% de IVA)
-    base_comision = total_bruto + emp_neto if incluir_empresas_comision else total_bruto
-    comision_monto = round(base_comision * (comision_pct / 100.0), 2)
-    total_gastos = round(comision_monto + viaticos + extras + combustible, 2)
+    # Comisión calculada sobre Productos + TOTAL de Empresas (con IVA incluido)
+    base_comision = round(total_bruto + emp_total, 2) if incluir_empresas_comision else total_bruto
+    comision_monto = round(base_comision * (num_seguro(comision_pct) / 100.0), 2)
+    total_gastos = round(comision_monto + num_seguro(viaticos) + num_seguro(extras) + num_seguro(combustible), 2)
     neto_a_rendir = round(total_bruto - total_gastos, 2)
 
-    df_transf_ok = df_transf.dropna(how="all").copy()
-    total_transf = float(pd.to_numeric(df_transf_ok["Monto"], errors="coerce").fillna(0).sum()) if not df_transf_ok.empty else 0.0
+    df_transf_ok = df_transf.dropna(how="all").copy() if not df_transf.empty else pd.DataFrame()
+    total_transf = round(
+        sum(num_seguro(r.get("Monto", 0)) for _, r in df_transf_ok.iterrows()), 2
+    ) if not df_transf_ok.empty else 0.0
 
-    df_deudas_ok = df_deudas.dropna(how="all").copy()
-    total_deudas = float(pd.to_numeric(df_deudas_ok["Deuda"], errors="coerce").fillna(0).sum()) if not df_deudas_ok.empty else 0.0
+    df_deudas_ok = df_deudas.dropna(how="all").copy() if not df_deudas.empty else pd.DataFrame()
+    total_deudas = round(
+        sum(num_seguro(r.get("Deuda", 0)) for _, r in df_deudas_ok.iterrows()), 2
+    ) if not df_deudas_ok.empty else 0.0
 
-    df_cli_ef_ok = df_cli_ef.dropna(how="all").copy()
-    cobros_ef_clientes = float(pd.to_numeric(df_cli_ef_ok["Monto_Efectivo"], errors="coerce").fillna(0).sum()) if not df_cli_ef_ok.empty else 0.0
+    df_cli_ef_ok = df_cli_ef.dropna(how="all").copy() if not df_cli_ef.empty else pd.DataFrame()
+    cobros_ef_clientes = round(
+        sum(num_seguro(r.get("Monto_Efectivo", 0)) for _, r in df_cli_ef_ok.iterrows()), 2
+    ) if not df_cli_ef_ok.empty else 0.0
 
-    diferencia = round((efectivo_caja + total_transf) - neto_a_rendir, 2)
+    diferencia = round((num_seguro(efectivo_caja) + total_transf) - neto_a_rendir, 2)
 
-    # Armado ordenado de la hoja diaria
     filas = [
         ["FECHA", str(fecha_dia), "HOJA", nombre_hoja, "REPARTO", reparto, "PERSONAL", personal],
         [],
         ["=== 1. RENDICION DE PRODUCTOS (PRECIO VENTA) ==="],
         ["Producto", "Precio Vta", "Inicial", "1° Recarga", "2° Recarga", "Final", "Saldo", "Rendir"],
     ]
-    for _, r in df_prod.iterrows():
+    for _, r in df_p.iterrows():
         filas.append([
-            r["Producto"],
-            float(r["Precio Vta"]),
-            float(r["Inicial"]),
-            float(r["1° Recarga"]),
-            float(r["2° Recarga"]),
-            float(r["Final"]),
-            float(r["Saldo"]),
-            float(r["Rendir"]),
+            str(r["Producto"]),
+            num_seguro(r["Precio Vta"]),
+            num_seguro(r["Inicial"]),
+            num_seguro(r["1° Recarga"]),
+            num_seguro(r["2° Recarga"]),
+            num_seguro(r["Final"]),
+            num_seguro(r["Saldo"]),
+            num_seguro(r["Rendir"]),
         ])
     filas.append(["TOTAL BRUTO A RENDIR", "", "", "", "", "", "", total_bruto])
 
-    detalle_com = f"{comision_pct}% (Prod + Neto Empresas sin IVA)" if incluir_empresas_comision else f"{comision_pct}% (Solo Prod)"
+    detalle_com = f"{comision_pct}% (Prod + Total Empresas c/ IVA)" if incluir_empresas_comision else f"{comision_pct}% (Solo Prod)"
     filas += [
         [],
         ["=== 2. CAJA, GASTOS Y CONTROL ==="],
         ["Concepto", "Monto", "Detalle"],
-        ["Base de comisión", round(base_comision, 2), detalle_com],
+        ["Base de comisión", base_comision, detalle_com],
         ["Comisión por venta", comision_monto, detalle_com],
-        ["Viáticos", viaticos, ""],
-        ["Combustible", combustible, ""],
-        ["Extras", extras, ""],
+        ["Viáticos", num_seguro(viaticos), ""],
+        ["Combustible", num_seguro(combustible), ""],
+        ["Extras", num_seguro(extras), ""],
         ["Total Gastos", total_gastos, ""],
         ["Neto a Rendir", neto_a_rendir, "Bruto - Gastos"],
-        ["Total Billetes Contados", total_billetes, ""],
-        ["Total Efectivo en Caja", efectivo_caja, ""],
+        ["Total Billetes Contados", num_seguro(total_billetes), ""],
+        ["Total Efectivo en Caja", num_seguro(efectivo_caja), ""],
         ["Total Transferencias", total_transf, ""],
         ["Diferencia (Sobran + / Faltan -)", diferencia, ""],
         [],
@@ -355,8 +436,8 @@ def crear_hoja_diaria(
         ["Denominación ($)", "Cantidad", "Subtotal ($)"],
     ]
     for _, r in df_billetes_calc.iterrows():
-        filas.append([int(r["Denominacion"]), int(r["Cantidad"]), float(r["Subtotal"])])
-    filas.append(["TOTAL BILLETES", "", total_billetes])
+        filas.append([int(num_seguro(r["Denominacion"])), int(num_seguro(r["Cantidad"])), num_seguro(r["Subtotal"])])
+    filas.append(["TOTAL BILLETES", "", num_seguro(total_billetes)])
 
     filas += [
         [],
@@ -367,11 +448,11 @@ def crear_hoja_diaria(
     if not df_cli_ef_ok.empty:
         for _, r in df_cli_ef_ok.iterrows():
             cli = str(r.get("Cliente", "")).strip()
-            a12_c = float(pd.to_numeric(r.get("A12L", 0), errors="coerce") or 0)
-            a20_c = float(pd.to_numeric(r.get("A20L", 0), errors="coerce") or 0)
-            s15_c = float(pd.to_numeric(r.get("S1_5L", 0), errors="coerce") or 0)
-            s650_c = float(pd.to_numeric(r.get("S650ml", 0), errors="coerce") or 0)
-            m_ef = float(pd.to_numeric(r.get("Monto_Efectivo", 0), errors="coerce") or 0)
+            a12_c = num_seguro(r.get("A12L", 0))
+            a20_c = num_seguro(r.get("A20L", 0))
+            s15_c = num_seguro(r.get("S1_5L", 0))
+            s650_c = num_seguro(r.get("S650ml", 0))
+            m_ef = num_seguro(r.get("Monto_Efectivo", 0))
             if not cli and (a12_c + a20_c + s15_c + s650_c + m_ef) == 0:
                 continue
             tiene_cli_ef = True
@@ -386,10 +467,16 @@ def crear_hoja_diaria(
         ["=== 4. TRANSFERENCIAS ==="],
         ["Cliente / Concepto", "Monto"],
     ]
+    tiene_tr = False
     if not df_transf_ok.empty:
         for _, r in df_transf_ok.iterrows():
-            filas.append([str(r.get("Cliente", "")), float(pd.to_numeric(r.get("Monto", 0), errors="coerce") or 0)])
-    else:
+            cli_t = str(r.get("Cliente", "")).strip()
+            m_t = num_seguro(r.get("Monto", 0))
+            if not cli_t and m_t == 0:
+                continue
+            tiene_tr = True
+            filas.append([cli_t, m_t])
+    if not tiene_tr:
         filas.append(["Sin movimientos", 0])
 
     filas += [
@@ -397,15 +484,18 @@ def crear_hoja_diaria(
         ["=== 5. DEUDAS DEL DIA ==="],
         ["Cliente", "Detalle", "Monto", "Deuda"],
     ]
+    tiene_deu = False
     if not df_deudas_ok.empty:
         for _, r in df_deudas_ok.iterrows():
-            filas.append([
-                str(r.get("Cliente", "")),
-                str(r.get("Detalle", "")),
-                float(pd.to_numeric(r.get("Monto", 0), errors="coerce") or 0),
-                float(pd.to_numeric(r.get("Deuda", 0), errors="coerce") or 0),
-            ])
-    else:
+            cli_d = str(r.get("Cliente", "")).strip()
+            det_d = str(r.get("Detalle", "")).strip()
+            m_d = num_seguro(r.get("Monto", 0))
+            d_d = num_seguro(r.get("Deuda", 0))
+            if not cli_d and not det_d and m_d == 0 and d_d == 0:
+                continue
+            tiene_deu = True
+            filas.append([cli_d, det_d, m_d, d_d])
+    if not tiene_deu:
         filas.append(["Sin deudas", "", 0, 0])
 
     filas += [
@@ -415,38 +505,38 @@ def crear_hoja_diaria(
     ]
     for _, r in df_stock.iterrows():
         filas.append([
-            str(r["Concepto"]),
-            float(pd.to_numeric(r["Vacíos Recup."], errors="coerce") or 0),
-            float(pd.to_numeric(r["Stock Vacío"], errors="coerce") or 0),
-            float(pd.to_numeric(r["Stock Empresa"], errors="coerce") or 0),
-            float(pd.to_numeric(r["Dañados"], errors="coerce") or 0),
-            float(pd.to_numeric(r["Producido"], errors="coerce") or 0),
+            str(r.get("Concepto", "")),
+            num_seguro(r.get("Vacíos Recup.", 0)),
+            num_seguro(r.get("Stock Vacío", 0)),
+            num_seguro(r.get("Stock Empresa", 0)),
+            num_seguro(r.get("Dañados", 0)),
+            num_seguro(r.get("Producido", 0)),
         ])
 
     filas += [
         [],
-        ["=== 7. EMPRESAS (LOS LAPACHOS / LOS COATIES) — NETO E IVA 21% ==="],
+        ["=== 7. EMPRESAS (LOS LAPACHOS / LOS COATIES) — TOTAL C/ IVA, NETO E IVA 21% ==="],
         ["Empresa", "A12L", "A20L", "S1_5L", "S650ml", "H3kg", "H10kg", "Monto Neto", "IVA 21%", "Total"],
     ]
     if not df_emp_calc.empty:
         for _, r in df_emp_calc.iterrows():
             filas.append([
                 str(r["Empresa"]),
-                float(r["A12L"]),
-                float(r["A20L"]),
-                float(r["S1_5L"]),
-                float(r["S650ml"]),
-                float(r["H3kg"]),
-                float(r["H10kg"]),
-                float(r["Monto_Neto"]),
-                float(r["IVA_21"]),
-                float(r["Total"]),
+                num_seguro(r["A12L"]),
+                num_seguro(r["A20L"]),
+                num_seguro(r["S1_5L"]),
+                num_seguro(r["S650ml"]),
+                num_seguro(r["H3kg"]),
+                num_seguro(r["H10kg"]),
+                num_seguro(r["Monto_Neto"]),
+                num_seguro(r["IVA_21"]),
+                num_seguro(r["Total"]),
             ])
-        filas.append(["TOTAL EMPRESAS", "", "", "", "", "", "", round(emp_neto, 2), round(emp_iva, 2), round(emp_total, 2)])
+        filas.append(["TOTAL EMPRESAS", "", "", "", "", "", "", emp_neto, emp_iva, emp_total])
     else:
         filas.append(["Sin entregas a empresas hoy", 0, 0, 0, 0, 0, 0, 0, 0, 0])
 
-    ws.update("A1", filas, value_input_option="USER_ENTERED")
+    ws.update("A1", limpiar_para_sheets(filas), value_input_option="USER_ENTERED")
 
     resumen_row = {
         "Fecha": str(fecha_dia),
@@ -455,17 +545,17 @@ def crear_hoja_diaria(
         "Personal": personal,
         "Rendir_Productos": total_bruto,
         "Comision": comision_monto,
-        "Viaticos": viaticos,
-        "Extras": extras,
+        "Viaticos": num_seguro(viaticos),
+        "Extras": num_seguro(extras),
         "Neto_a_Rendir": neto_a_rendir,
-        "Efectivo_Caja": efectivo_caja,
+        "Efectivo_Caja": num_seguro(efectivo_caja),
         "Transferencias": total_transf,
-        "Combustible": combustible,
+        "Combustible": num_seguro(combustible),
         "Total_Deudas": total_deudas,
-        "Cobros_Efectivo_Clientes": round(cobros_ef_clientes, 2),
-        "Empresas_Total": round(emp_total, 2),
-        "Empresas_Neto": round(emp_neto, 2),
-        "Empresas_IVA_21": round(emp_iva, 2),
+        "Cobros_Efectivo_Clientes": cobros_ef_clientes,
+        "Empresas_Total": emp_total,
+        "Empresas_Neto": emp_neto,
+        "Empresas_IVA_21": emp_iva,
         "Diferencia_Sobran_Faltan": diferencia,
     }
     actualizar_resumen_mes(sh, resumen_row)
@@ -494,6 +584,14 @@ with st.sidebar:
     personal = st.text_input("Personal", value="GABY")
     sobrescribir = st.checkbox("Si la hoja DDMM ya existe, reemplazarla", value=True)
     st.divider()
+    st.subheader("Conexión con otro programa")
+    pestana_externa = st.text_input(
+        "Pestaña externa (opcional)",
+        value="",
+        placeholder="Ej: MOVIMIENTOS_EXT",
+        help="Nombre de una pestaña en este mismo Google Sheets llenada por otro programa.",
+    )
+    st.divider()
     with st.expander("Ver pestañas en Google Sheets", expanded=False):
         try:
             hojas_actuales = listar_pestanas_cacheada(sh, st.session_state.refresh_cierre)
@@ -511,7 +609,6 @@ tab1, tab2, tab3, tab4, tab5 = st.tabs([
 
 with tab1:
     st.subheader("Carga de mercadería, dispensadores y recargas")
-    st.caption("Incluye productos base y **Dispensador Natural** (ajustá su precio el día que se venda).")
     df_init_prod = pd.DataFrame([
         {
             "Producto": prod,
@@ -527,12 +624,12 @@ with tab1:
 
     preview = df_prod.copy()
     preview["Saldo"] = (
-        preview["Inicial"].fillna(0)
-        + preview["1° Recarga"].fillna(0)
-        + preview["2° Recarga"].fillna(0)
-        - preview["Final"].fillna(0)
+        pd.to_numeric(preview["Inicial"], errors="coerce").fillna(0)
+        + pd.to_numeric(preview["1° Recarga"], errors="coerce").fillna(0)
+        + pd.to_numeric(preview["2° Recarga"], errors="coerce").fillna(0)
+        - pd.to_numeric(preview["Final"], errors="coerce").fillna(0)
     )
-    preview["Rendir"] = preview["Saldo"] * preview["Precio Vta"].fillna(0)
+    preview["Rendir"] = preview["Saldo"] * pd.to_numeric(preview["Precio Vta"], errors="coerce").fillna(0)
     st.metric("Total Bruto a Rendir ($)", f"{preview['Rendir'].sum():,.2f}")
 
 with tab2:
@@ -544,7 +641,7 @@ with tab2:
     extras = c4.number_input("Extras ($)", min_value=0.0, value=0.0, step=500.0)
 
     incluir_empresas_comision = st.checkbox(
-        "Incluir neto de empresas (sin el 21% de IVA) en el cálculo de comisión",
+        "Incluir total de empresas (con IVA) en el cálculo de comisión",
         value=True,
     )
 
@@ -562,11 +659,16 @@ with tab2:
         key="ed_billetes",
     )
     df_billetes_calc, total_billetes = calcular_billetes(df_billetes_edit)
-    st.caption("Subtotales por denominación: " + " | ".join(
-        f"${int(r['Denominacion'])}×{int(r['Cantidad'])}=${float(r['Subtotal']):,.0f}"
-        for _, r in df_billetes_calc.iterrows()
-        if int(r["Cantidad"]) > 0
-    ) if total_billetes > 0 else "Cargá cantidades de billetes para ver el total.")
+    st.caption(
+        "Subtotales: "
+        + " | ".join(
+            f"${int(r['Denominacion'])}×{int(r['Cantidad'])}=${float(r['Subtotal']):,.0f}"
+            for _, r in df_billetes_calc.iterrows()
+            if int(r["Cantidad"]) > 0
+        )
+        if total_billetes > 0
+        else "Cargá cantidades de billetes para ver el total."
+    )
 
     usar_billetes_como_caja = st.checkbox("Usar el Total de Billetes como Total Efectivo en Caja", value=True)
     if usar_billetes_como_caja:
@@ -576,24 +678,33 @@ with tab2:
         efectivo_caja = st.number_input("Total Efectivo en Caja ($)", min_value=0.0, value=total_billetes, step=1000.0)
 
 with tab3:
+    df_tr_ext, df_cli_ext = cargar_movimientos_externos(sh, pestana_externa, fecha_dia, st.session_state.refresh_cierre)
+
     st.subheader("Clientes que pagan en efectivo y bidones entregados")
+    df_cli_base = pd.DataFrame([
+        {"Cliente": "", "A12L": 0, "A20L": 0, "S1_5L": 0, "S650ml": 0, "Monto_Efectivo": 0.0}
+    ])
+    if not df_cli_ext.empty:
+        df_cli_base = pd.concat([df_cli_ext, df_cli_base], ignore_index=True)
+
     df_cli_ef = st.data_editor(
-        pd.DataFrame([
-            {"Cliente": "", "A12L": 0, "A20L": 0, "S1_5L": 0, "S650ml": 0, "Monto_Efectivo": 0.0}
-        ]),
+        df_cli_base,
         use_container_width=True,
         num_rows="dynamic",
         key="ed_cli_ef",
     )
-    tot_cli_ef = float(pd.to_numeric(df_cli_ef["Monto_Efectivo"], errors="coerce").fillna(0).sum()) if not df_cli_ef.empty else 0.0
+    tot_cli_ef = sum(num_seguro(x) for x in df_cli_ef.get("Monto_Efectivo", []))
     st.caption(f"Total cobrado en efectivo a clientes listados: **${tot_cli_ef:,.2f}**")
 
     st.divider()
     col_t, col_d = st.columns(2)
     with col_t:
         st.subheader("Transferencias")
+        df_tr_base = pd.DataFrame([{"Cliente": "", "Monto": 0.0}])
+        if not df_tr_ext.empty:
+            df_tr_base = pd.concat([df_tr_ext, df_tr_base], ignore_index=True)
         df_transf = st.data_editor(
-            pd.DataFrame([{"Cliente": "", "Monto": 0.0}]),
+            df_tr_base,
             use_container_width=True,
             num_rows="dynamic",
             key="ed_transf",
@@ -609,15 +720,15 @@ with tab3:
 
 with tab4:
     st.subheader("Entregas a Empresas (Los Lapachos / Los Coaties)")
-    st.caption("Completá solo los días que vayas a las empresas. La comisión se calcula sobre el Monto Neto (sin el 21% de IVA).")
+    st.caption("Los precios unitarios de empresa expresan el Total con IVA; la comisión se calcula sobre este Total c/ IVA y se discrimina Neto e IVA 21%.")
 
-    with st.expander("Precios netos unitarios para empresas (ajustables)", expanded=False):
+    with st.expander("Precios unitarios para empresas (con IVA incluido, ajustables)", expanded=False):
         p1, p2, p3 = st.columns(3)
-        p_a12 = p1.number_input("Neto A12L ($)", value=PRECIOS_EMPRESA_DEFAULT["A12L"], step=0.001, format="%.3f")
-        p_a20 = p2.number_input("Neto A20L ($)", value=PRECIOS_EMPRESA_DEFAULT["A20L"], step=0.001, format="%.3f")
-        p_s15 = p3.number_input("Neto S1,5L ($)", value=PRECIOS_EMPRESA_DEFAULT["S1_5L"], step=0.001, format="%.3f")
+        p_a12 = p1.number_input("Unitario A12L c/IVA ($)", value=PRECIOS_EMPRESA_DEFAULT["A12L"], step=0.001, format="%.3f")
+        p_a20 = p2.number_input("Unitario A20L c/IVA ($)", value=PRECIOS_EMPRESA_DEFAULT["A20L"], step=0.001, format="%.3f")
+        p_s15 = p3.number_input("Unitario S1,5L c/IVA ($)", value=PRECIOS_EMPRESA_DEFAULT["S1_5L"], step=1.0, format="%.2f")
 
-    precios_netos_actuales = {
+    precios_empresas_actuales = {
         "A12L": p_a12,
         "A20L": p_a20,
         "S1_5L": p_s15,
@@ -631,12 +742,12 @@ with tab4:
         {"Empresa": "LOS COATIES", "A12L": 0, "A20L": 0, "S1_5L": 0, "S650ml": 0, "H3kg": 0, "H10kg": 0, "Total": 0.0},
     ])
     df_emp = st.data_editor(df_emp_init, use_container_width=True, num_rows="dynamic", key="ed_emp")
-    df_emp_calc = calcular_filas_empresas(df_emp, precios_netos_actuales)
+    df_emp_calc = calcular_filas_empresas(df_emp, precios_empresas_actuales)
 
     m1, m2, m3 = st.columns(3)
-    m1.metric("Monto Neto Empresas ($)", f"{df_emp_calc['Monto_Neto'].sum() if not df_emp_calc.empty else 0.0:,.2f}")
-    m2.metric("IVA 21% Empresas ($)", f"{df_emp_calc['IVA_21'].sum() if not df_emp_calc.empty else 0.0:,.2f}")
-    m3.metric("Total Empresas c/ IVA ($)", f"{df_emp_calc['Total'].sum() if not df_emp_calc.empty else 0.0:,.2f}")
+    m1.metric("Total Empresas c/ IVA ($)", f"{df_emp_calc['Total'].sum() if not df_emp_calc.empty else 0.0:,.2f}")
+    m2.metric("Monto Neto Empresas ($)", f"{df_emp_calc['Monto_Neto'].sum() if not df_emp_calc.empty else 0.0:,.2f}")
+    m3.metric("IVA 21% Empresas ($)", f"{df_emp_calc['IVA_21'].sum() if not df_emp_calc.empty else 0.0:,.2f}")
 
     st.divider()
     st.subheader("Vacíos, stock y producción")
@@ -685,8 +796,8 @@ with tab5:
         st.cache_data.clear()
 
     try:
-        cols_res, filas_res = leer_tabla_cacheada(sh, "RESUMEN_MES", ENCABEZADOS_RESUMEN, st.session_state.refresh_cierre)
-        cols_iva, filas_iva = leer_tabla_cacheada(sh, "FACTURACION_IVA", ENCABEZADOS_IVA, st.session_state.refresh_cierre)
+        cols_res, filas_res = leer_tabla_cacheada(sh, "RESUMEN_MES", ENCABEZADOS_RESUMEN, True, st.session_state.refresh_cierre)
+        cols_iva, filas_iva = leer_tabla_cacheada(sh, "FACTURACION_IVA", ENCABEZADOS_IVA, True, st.session_state.refresh_cierre)
 
         if filas_res:
             df_res = pd.DataFrame(filas_res, columns=cols_res)
