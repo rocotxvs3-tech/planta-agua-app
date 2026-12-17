@@ -14,6 +14,8 @@ SCOPES = [
     "https://www.googleapis.com/auth/drive",
 ]
 
+PESTANA_VENTAS_DEFAULT = "Ventas"
+
 PRODUCTOS_BASE = [
     ("Agua 12Lts", 4500.0),
     ("Agua 20Lts", 7500.0),
@@ -77,7 +79,7 @@ ENCABEZADOS_IVA = [
 
 st.set_page_config(page_title="Planta de Agua — Carga Diaria", layout="wide")
 st.title("Control Diario de Repartos y Cierre Contable")
-st.caption("Pago de gastos y comisión desde efectivo, deuda de comisión si no alcanza y cierre mensual.")
+st.caption("Conectado a la pestaña Ventas de Google Sheets, dispensador fuera de comisión, deuda de comisión y cierre mensual.")
 
 
 # ------------------------------------------------------------------------------
@@ -199,52 +201,113 @@ def obtener_o_crear_hoja_iva(sh):
     return ws, ENCABEZADOS_IVA
 
 
-def cargar_movimientos_externos(sh, nombre_pestana_ext: str, fecha_dia: date, refresh_token: int):
-    """Lee una pestaña alimentada por otro programa dentro del mismo Google Sheets."""
-    if not nombre_pestana_ext.strip():
-        return pd.DataFrame(), pd.DataFrame()
+def _buscar_col(df: pd.DataFrame, candidatos: list[str]):
+    mapa = {str(c).strip().lower().replace("ó", "o").replace("í", "i"): c for c in df.columns}
+    for cand in candidatos:
+        clave = cand.strip().lower().replace("ó", "o").replace("í", "i")
+        if clave in mapa:
+            return mapa[clave]
+    for k, orig in mapa.items():
+        for cand in candidatos:
+            if cand.strip().lower() in k:
+                return orig
+    return None
 
-    cols, filas = leer_tabla_cacheada(sh, nombre_pestana_ext.strip(), [], False, refresh_token)
+
+def cargar_ventas_pestana(sh, nombre_pestana: str, fecha_dia: date, refresh_token: int):
+    """
+    Lee la pestaña 'Ventas' (u otra indicada) con columnas:
+    Fecha | Cliente | Bidón 12 L | Bidón 20 L | Soda | Otro_Detalle | Otro_Cant |
+    Importe | Efectivo | Transferencia | Forma_Pago | Faltante | Notas
+    """
+    if not nombre_pestana.strip():
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+
+    cols, filas = leer_tabla_cacheada(sh, nombre_pestana.strip(), [], False, refresh_token)
     if not filas or not cols:
-        return pd.DataFrame(), pd.DataFrame()
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
 
-    df_ext = pd.DataFrame(filas, columns=cols)
-    df_ext.columns = [str(c).strip() for c in df_ext.columns]
+    df_v = pd.DataFrame(filas, columns=cols)
+    df_v.columns = [str(c).strip() for c in df_v.columns]
 
-    col_fecha = next((c for c in df_ext.columns if c.lower() == "fecha"), None)
+    col_fecha = _buscar_col(df_v, ["fecha"])
     if col_fecha:
         f_str = str(fecha_dia)
         f_ddmm = fecha_dia.strftime("%d%m")
         f_dmy = fecha_dia.strftime("%d/%m/%Y")
-        mask = df_ext[col_fecha].astype(str).str.strip().isin([f_str, f_ddmm, f_dmy])
-        if mask.any():
-            df_ext = df_ext[mask].copy()
+        f_ymd_slash = fecha_dia.strftime("%Y/%m/%d")
+        mask_f = df_v[col_fecha].astype(str).str.strip().isin([f_str, f_ddmm, f_dmy, f_ymd_slash])
+        if mask_f.any():
+            df_v = df_v[mask_f].copy()
 
-    col_tipo = next((c for c in df_ext.columns if c.lower() in ["tipo", "medio", "categoria", "concepto"]), None)
-    col_cli = next((c for c in df_ext.columns if c.lower() in ["cliente", "nombre", "detalle"]), None)
-    col_monto = next((c for c in df_ext.columns if c.lower() in ["monto", "importe", "total", "monto_efectivo"]), None)
+    col_cli = _buscar_col(df_v, ["cliente"])
+    col_b12 = _buscar_col(df_v, ["bidon 12 l", "bidon 12l", "a12l", "12 l", "12l"])
+    col_b20 = _buscar_col(df_v, ["bidon 20 l", "bidon 20l", "a20l", "20 l", "20l"])
+    col_soda = _buscar_col(df_v, ["soda", "s1_5l", "soda 1,5"])
+    col_otro_det = _buscar_col(df_v, ["otro_detalle", "otro detalle", "detalle"])
+    col_otro_cant = _buscar_col(df_v, ["otro_cant", "otro cant", "dispensador"])
+    col_imp = _buscar_col(df_v, ["importe", "total", "monto"])
+    col_ef = _buscar_col(df_v, ["efectivo"])
+    col_tr = _buscar_col(df_v, ["transferencia", "transferencias"])
+    col_fp = _buscar_col(df_v, ["forma_pago", "forma pago", "medio"])
+    col_falt = _buscar_col(df_v, ["faltante", "deuda"])
+    col_notas = _buscar_col(df_v, ["notas", "observaciones"])
 
-    transf_rows = []
     cli_ef_rows = []
+    transf_rows = []
+    falt_rows = []
 
-    for _, r in df_ext.iterrows():
-        tipo_val = str(r[col_tipo]).strip().lower() if col_tipo else ""
-        cli_val = str(r[col_cli]).strip() if col_cli else ""
-        monto_val = num_seguro(r[col_monto], 0.0) if col_monto else 0.0
+    for _, r in df_v.iterrows():
+        cliente = str(r[col_cli]).strip() if col_cli else ""
+        b12 = num_seguro(r[col_b12], 0.0) if col_b12 else 0.0
+        b20 = num_seguro(r[col_b20], 0.0) if col_b20 else 0.0
+        soda = num_seguro(r[col_soda], 0.0) if col_soda else 0.0
+        otro_det = str(r[col_otro_det]).strip() if col_otro_det else ""
+        otro_cant = num_seguro(r[col_otro_cant], 0.0) if col_otro_cant else 0.0
+        importe = num_seguro(r[col_imp], 0.0) if col_imp else 0.0
+        ef_val = num_seguro(r[col_ef], 0.0) if col_ef else 0.0
+        tr_val = num_seguro(r[col_tr], 0.0) if col_tr else 0.0
+        forma_pago = str(r[col_fp]).strip().lower() if col_fp else ""
+        falt_val = num_seguro(r[col_falt], 0.0) if col_falt else 0.0
+        notas = str(r[col_notas]).strip() if col_notas else ""
 
-        if "transf" in tipo_val:
-            transf_rows.append({"Cliente": cli_val or "Transferencia externa", "Monto": monto_val})
-        else:
-            cli_ef_rows.append({
-                "Cliente": cli_val or "Cliente efectivo externo",
-                "A12L": num_seguro(r.get("A12L", 0), 0.0),
-                "A20L": num_seguro(r.get("A20L", 0), 0.0),
-                "S1_5L": num_seguro(r.get("S1_5L", 0), 0.0),
-                "S650ml": num_seguro(r.get("S650ml", 0), 0.0),
-                "Monto_Efectivo": monto_val,
+        if not cliente and (b12 + b20 + soda + otro_cant + importe + ef_val + tr_val + falt_val) == 0:
+            continue
+
+        # Determinar efectivo cobrado al cliente
+        if "ef" in forma_pago or ef_val > 0:
+            monto_ef = ef_val if ef_val > 0 else (importe if "ef" in forma_pago and tr_val == 0 else 0.0)
+            if monto_ef > 0 or "ef" in forma_pago:
+                cli_ef_rows.append({
+                    "Cliente": cliente,
+                    "Bidon_12L": b12,
+                    "Bidon_20L": b20,
+                    "Soda": soda,
+                    "Otro_Detalle": otro_det,
+                    "Otro_Cant": otro_cant,
+                    "Monto_Efectivo": monto_ef,
+                })
+
+        # Determinar transferencia
+        if "transf" in forma_pago or tr_val > 0:
+            monto_tr = tr_val if tr_val > 0 else (importe if "transf" in forma_pago else 0.0)
+            if monto_tr > 0 or "transf" in forma_pago:
+                transf_rows.append({
+                    "Cliente": cliente,
+                    "Monto": monto_tr,
+                })
+
+        # Faltante / deuda si aplica
+        if falt_val > 0:
+            detalle_f = " | ".join([x for x in [otro_det, notas] if x])
+            falt_rows.append({
+                "Cliente": cliente,
+                "Detalle": detalle_f if detalle_f else "Faltante en planilla Ventas",
+                "Monto": importe,
+                "Deuda": falt_val,
             })
 
-    return pd.DataFrame(transf_rows), pd.DataFrame(cli_ef_rows)
+    return df_v, pd.DataFrame(cli_ef_rows), pd.DataFrame(transf_rows), pd.DataFrame(falt_rows)
 
 
 def calcular_billetes(df_billetes: pd.DataFrame) -> tuple[pd.DataFrame, float]:
@@ -491,25 +554,26 @@ def crear_hoja_diaria(
     filas += [
         [],
         ["=== 3. CLIENTES QUE PAGAN EN EFECTIVO Y BIDONES ENTREGADOS ==="],
-        ["Cliente", "A12L", "A20L", "S1_5L", "S650ml", "Monto Efectivo ($)"],
+        ["Cliente", "Bidón 12 L", "Bidón 20 L", "Soda", "Otro_Detalle", "Otro_Cant", "Monto Efectivo ($)"],
     ]
     tiene_cli_ef = False
     if not df_cli_ef_ok.empty:
         for _, r in df_cli_ef_ok.iterrows():
             cli = str(r.get("Cliente", "")).strip()
-            a12_c = num_seguro(r.get("A12L", 0))
-            a20_c = num_seguro(r.get("A20L", 0))
-            s15_c = num_seguro(r.get("S1_5L", 0))
-            s650_c = num_seguro(r.get("S650ml", 0))
+            b12_c = num_seguro(r.get("Bidon_12L", 0))
+            b20_c = num_seguro(r.get("Bidon_20L", 0))
+            soda_c = num_seguro(r.get("Soda", 0))
+            o_det = str(r.get("Otro_Detalle", "")).strip()
+            o_cant = num_seguro(r.get("Otro_Cant", 0))
             m_ef = num_seguro(r.get("Monto_Efectivo", 0))
-            if not cli and (a12_c + a20_c + s15_c + s650_c + m_ef) == 0:
+            if not cli and (b12_c + b20_c + soda_c + o_cant + m_ef) == 0:
                 continue
             tiene_cli_ef = True
-            filas.append([cli, a12_c, a20_c, s15_c, s650_c, m_ef])
+            filas.append([cli, b12_c, b20_c, soda_c, o_det, o_cant, m_ef])
     if not tiene_cli_ef:
-        filas.append(["Sin clientes en efectivo cargados", 0, 0, 0, 0, 0])
+        filas.append(["Sin clientes en efectivo cargados", 0, 0, 0, "", 0, 0])
     else:
-        filas.append(["TOTAL COBRADO EN EFECTIVO (CLIENTES)", "", "", "", "", cobros_ef_clientes])
+        filas.append(["TOTAL COBRADO EN EFECTIVO (CLIENTES)", "", "", "", "", "", cobros_ef_clientes])
 
     filas += [
         [],
@@ -636,12 +700,11 @@ with st.sidebar:
     personal = st.text_input("Personal", value="GABY")
     sobrescribir = st.checkbox("Si la hoja DDMM ya existe, reemplazarla", value=True)
     st.divider()
-    st.subheader("Conexión con otro programa")
-    pestana_externa = st.text_input(
-        "Pestaña externa (opcional)",
-        value="",
-        placeholder="Ej: MOVIMIENTOS_EXT",
-        help="Nombre de una pestaña en este mismo Google Sheets llenada por otro programa.",
+    st.subheader("Conexión con planilla de Ventas")
+    pestana_ventas = st.text_input(
+        "Nombre de pestaña de clientes / ventas",
+        value=PESTANA_VENTAS_DEFAULT,
+        help="Pestaña con columnas Fecha, Cliente, Bidón 12 L, Bidón 20 L, Soda, Otro_Detalle, Otro_Cant, Importe, Efectivo, Transferencia, Forma_Pago, Faltante, Notas.",
     )
     st.divider()
     with st.expander("Ver pestañas en Google Sheets", expanded=False):
@@ -651,10 +714,14 @@ with st.sidebar:
         except Exception as e:
             st.caption(f"No se pudieron listar ahora: {e}")
 
+df_ventas_dia, df_cli_ext, df_tr_ext, df_falt_ext = cargar_ventas_pestana(
+    sh, pestana_ventas, fecha_dia, st.session_state.refresh_cierre
+)
+
 tab1, tab2, tab3, tab4, tab5 = st.tabs([
     "1. Rendición de Productos",
     "2. Caja y Billetes",
-    "3. Clientes Efectivo, Transf. y Deudas",
+    "3. Clientes, Transferencias y Deudas",
     "4. Empresas (IVA), Stock y Guardar",
     "5. Cierre / Contadora",
 ])
@@ -726,7 +793,6 @@ with tab2:
     else:
         efectivo_caja = st.number_input("Total Efectivo en Caja ($)", min_value=0.0, value=total_billetes, step=1000.0)
 
-    # Vista previa de pago desde efectivo y deuda de comisión
     comision_prev = round(prod_sin_disp_prev * (num_seguro(comision_pct) / 100.0), 2)
     gastos_ef_prev, ef_disp_prev, com_pag_prev, deuda_com_prev = calcular_pago_efectivo(
         efectivo_caja=efectivo_caja,
@@ -742,47 +808,69 @@ with tab2:
     p2.metric("Comisión Pagada en Efectivo ($)", f"{com_pag_prev:,.2f}")
     p3.metric("Deuda de Comisión ($)", f"{deuda_com_prev:,.2f}")
     if deuda_com_prev > 0:
-        st.warning(f"El efectivo no alcanza para cubrir toda la comisión: queda una **Deuda de Comisión de ${deuda_com_prev:,.2f}** (efectivo disponible tras gastos: ${ef_disp_prev:,.2f}).")
+        st.warning(
+            f"El efectivo no alcanza para cubrir toda la comisión: queda una **Deuda de Comisión de ${deuda_com_prev:,.2f}** "
+            f"(efectivo disponible tras gastos: ${ef_disp_prev:,.2f})."
+        )
 
 with tab3:
-    df_tr_ext, df_cli_ext = cargar_movimientos_externos(sh, pestana_externa, fecha_dia, st.session_state.refresh_cierre)
+    st.subheader(f"Clientes y movimientos extraídos de '{pestana_ventas}' ({fecha_dia})")
+    if not df_ventas_dia.empty:
+        with st.expander("Ver tabla completa leída desde la pestaña Ventas", expanded=False):
+            st.dataframe(df_ventas_dia, use_container_width=True)
+    else:
+        st.info(f"No se encontraron filas para la fecha {fecha_dia} en la pestaña '{pestana_ventas}'. Podés cargar o completar abajo.")
 
-    st.subheader("Clientes que pagan en efectivo y bidones entregados")
-    df_cli_base = pd.DataFrame([
-        {"Cliente": "", "A12L": 0, "A20L": 0, "S1_5L": 0, "S650ml": 0, "Monto_Efectivo": 0.0}
-    ])
-    if not df_cli_ext.empty:
-        df_cli_base = pd.concat([df_cli_ext, df_cli_base], ignore_index=True)
-
+    st.markdown("### Clientes que pagan en efectivo y entregas")
+    df_cli_base = (
+        df_cli_ext.copy()
+        if not df_cli_ext.empty
+        else pd.DataFrame([
+            {"Cliente": "", "Bidon_12L": 0, "Bidon_20L": 0, "Soda": 0, "Otro_Detalle": "", "Otro_Cant": 0, "Monto_Efectivo": 0.0}
+        ])
+    )
     df_cli_ef = st.data_editor(
         df_cli_base,
         use_container_width=True,
         num_rows="dynamic",
-        key="ed_cli_ef",
+        key=f"ed_cli_ef_{fecha_dia}_{pestana_ventas}",
     )
     tot_cli_ef = sum(num_seguro(x) for x in df_cli_ef.get("Monto_Efectivo", []))
-    st.caption(f"Total cobrado en efectivo a clientes listados: **${tot_cli_ef:,.2f}**")
+    tot_b20_ef = sum(num_seguro(x) for x in df_cli_ef.get("Bidon_20L", []))
+    tot_b12_ef = sum(num_seguro(x) for x in df_cli_ef.get("Bidon_12L", []))
+    st.caption(
+        f"Efectivo clientes: **${tot_cli_ef:,.2f}** | "
+        f"Bidones 20L: **{tot_b20_ef:,.0f}** | "
+        f"Bidones 12L: **{tot_b12_ef:,.0f}**"
+    )
 
     st.divider()
     col_t, col_d = st.columns(2)
     with col_t:
         st.subheader("Transferencias")
-        df_tr_base = pd.DataFrame([{"Cliente": "", "Monto": 0.0}])
-        if not df_tr_ext.empty:
-            df_tr_base = pd.concat([df_tr_ext, df_tr_base], ignore_index=True)
+        df_tr_base = (
+            df_tr_ext.copy()
+            if not df_tr_ext.empty
+            else pd.DataFrame([{"Cliente": "", "Monto": 0.0}])
+        )
         df_transf = st.data_editor(
             df_tr_base,
             use_container_width=True,
             num_rows="dynamic",
-            key="ed_transf",
+            key=f"ed_transf_{fecha_dia}_{pestana_ventas}",
         )
     with col_d:
-        st.subheader("Deudas")
+        st.subheader("Deudas / Faltantes")
+        df_deu_base = (
+            df_falt_ext.copy()
+            if not df_falt_ext.empty
+            else pd.DataFrame([{"Cliente": "", "Detalle": "", "Monto": 0.0, "Deuda": 0.0}])
+        )
         df_deudas = st.data_editor(
-            pd.DataFrame([{"Cliente": "", "Detalle": "", "Monto": 0.0, "Deuda": 0.0}]),
+            df_deu_base,
             use_container_width=True,
             num_rows="dynamic",
-            key="ed_deudas",
+            key=f"ed_deudas_{fecha_dia}_{pestana_ventas}",
         )
 
 with tab4:
