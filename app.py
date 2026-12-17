@@ -453,4 +453,151 @@ with tab2:
     combustible = c3.number_input("Combustible ($)", min_value=0.0, value=0.0, step=1000.0)
     extras = c4.number_input("Extras ($)", min_value=0.0, value=0.0, step=500.0)
 
-    efectivo_caja = st.
+    efectivo_caja = st.number_input("Total Efectivo en Caja ($)", min_value=0.0, value=0.0, step=1000.0)
+
+with tab3:
+    col_t, col_d = st.columns(2)
+    with col_t:
+        st.subheader("Transferencias")
+        df_transf = st.data_editor(
+            pd.DataFrame([{"Cliente": "", "Monto": 0.0}]),
+            use_container_width=True,
+            num_rows="dynamic",
+            key="ed_transf",
+        )
+    with col_d:
+        st.subheader("Deudas")
+        df_deudas = st.data_editor(
+            pd.DataFrame([{"Cliente": "", "Detalle": "", "Monto": 0.0, "Deuda": 0.0}]),
+            use_container_width=True,
+            num_rows="dynamic",
+            key="ed_deudas",
+        )
+
+with tab4:
+    st.subheader("Entregas a Empresas (Los Lapachos / Los Coaties)")
+    st.caption("Completá solo los días que vayas a las empresas. Si cargás cantidades, se calcula el Neto con el precio neto de empresa y se suma el IVA 21%.")
+
+    with st.expander("Precios netos unitarios para empresas (ajustables)", expanded=False):
+        p1, p2, p3 = st.columns(3)
+        p_a12 = p1.number_input("Neto A12L ($)", value=PRECIOS_EMPRESA_DEFAULT["A12L"], step=0.001, format="%.3f")
+        p_a20 = p2.number_input("Neto A20L ($)", value=PRECIOS_EMPRESA_DEFAULT["A20L"], step=0.001, format="%.3f")
+        p_s15 = p3.number_input("Neto S1,5L ($)", value=PRECIOS_EMPRESA_DEFAULT["S1_5L"], step=0.001, format="%.3f")
+
+    precios_netos_actuales = {
+        "A12L": p_a12,
+        "A20L": p_a20,
+        "S1_5L": p_s15,
+        "S650ml": PRECIOS_EMPRESA_DEFAULT["S650ml"],
+        "H3kg": PRECIOS_EMPRESA_DEFAULT["H3kg"],
+        "H10kg": PRECIOS_EMPRESA_DEFAULT["H10kg"],
+    }
+
+    df_emp_init = pd.DataFrame([
+        {"Empresa": "LOS LAPACHOS", "A12L": 0, "A20L": 0, "S1_5L": 0, "S650ml": 0, "H3kg": 0, "H10kg": 0, "Total": 0.0},
+        {"Empresa": "LOS COATIES", "A12L": 0, "A20L": 0, "S1_5L": 0, "S650ml": 0, "H3kg": 0, "H10kg": 0, "Total": 0.0},
+    ])
+    df_emp = st.data_editor(df_emp_init, use_container_width=True, num_rows="dynamic", key="ed_emp")
+    df_emp_calc = calcular_filas_empresas(df_emp, precios_netos_actuales)
+
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Monto Neto Empresas ($)", f"{df_emp_calc['Monto_Neto'].sum() if not df_emp_calc.empty else 0.0:,.2f}")
+    m2.metric("IVA 21% Empresas ($)", f"{df_emp_calc['IVA_21'].sum() if not df_emp_calc.empty else 0.0:,.2f}")
+    m3.metric("Total Empresas c/ IVA ($)", f"{df_emp_calc['Total'].sum() if not df_emp_calc.empty else 0.0:,.2f}")
+
+    st.divider()
+    st.subheader("Vacíos, stock y producción")
+    df_stock_init = pd.DataFrame([
+        {"Concepto": "Bidones 12L", "Vacíos Recup.": 0, "Stock Vacío": 0, "Stock Empresa": 0, "Dañados": 0, "Producido": 0},
+        {"Concepto": "Bidones 20L", "Vacíos Recup.": 0, "Stock Vacío": 0, "Stock Empresa": 0, "Dañados": 0, "Producido": 0},
+        {"Concepto": "Sifones 1,5L", "Vacíos Recup.": 0, "Stock Vacío": 0, "Stock Empresa": 0, "Dañados": 0, "Producido": 0},
+    ])
+    df_stock = st.data_editor(df_stock_init, use_container_width=True, num_rows="dynamic", key="ed_stock")
+
+    st.divider()
+    if st.button("Crear / Guardar hoja diaria en Google Sheets", type="primary", use_container_width=True):
+        with st.spinner("Creando hoja ordenada y actualizando RESUMEN_MES y FACTURACION_IVA..."):
+            nombre_hoja, resumen = crear_hoja_diaria(
+                sh=sh,
+                fecha_dia=fecha_dia,
+                reparto=reparto,
+                personal=personal,
+                df_prod=df_prod,
+                comision_pct=comision_pct,
+                viaticos=viaticos,
+                extras=extras,
+                combustible=combustible,
+                efectivo_caja=efectivo_caja,
+                df_transf=df_transf,
+                df_deudas=df_deudas,
+                df_stock=df_stock,
+                df_emp_calc=df_emp_calc,
+                sobrescribir=sobrescribir,
+            )
+        st.success(f"¡Listo! Se creó/actualizó la hoja **{nombre_hoja}**, **RESUMEN_MES** y **FACTURACION_IVA**.")
+        st.json(resumen)
+
+with tab5:
+    st.subheader("Cierre mensual para la contadora")
+    st.caption("Controlá los totales acumulados del mes y descargá el Excel ordenado listo para enviar.")
+
+    try:
+        ws_res, _ = obtener_o_crear_hoja_resumen(sh)
+        datos_res = ws_res.get_all_values()
+
+        ws_iva, enc_iva = obtener_o_crear_hoja_iva(sh)
+        datos_iva = ws_iva.get_all_values()
+
+        if len(datos_res) > 1:
+            df_res = pd.DataFrame(datos_res[1:], columns=datos_res[0])
+            cols_num = [
+                "Rendir_Productos",
+                "Comision",
+                "Viaticos",
+                "Extras",
+                "Neto_a_Rendir",
+                "Efectivo_Caja",
+                "Transferencias",
+                "Combustible",
+                "Total_Deudas",
+                "Empresas_Total",
+                "Empresas_Neto",
+                "Empresas_IVA_21",
+                "Diferencia_Sobran_Faltan",
+            ]
+            for c in cols_num:
+                if c in df_res.columns:
+                    df_res[c] = pd.to_numeric(df_res[c], errors="coerce").fillna(0.0)
+
+            st.dataframe(df_res, use_container_width=True)
+
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("Bruto Productos ($)", f"{df_res['Rendir_Productos'].sum():,.2f}")
+            c2.metric("Neto Empresas ($)", f"{df_res['Empresas_Neto'].sum():,.2f}")
+            c3.metric("IVA 21% Empresas ($)", f"{df_res['Empresas_IVA_21'].sum():,.2f}")
+            c4.metric("Total Empresas ($)", f"{df_res['Empresas_Total'].sum():,.2f}")
+
+            df_iva_exp = pd.DataFrame(datos_iva[1:], columns=datos_iva[0]) if len(datos_iva) > 1 else pd.DataFrame(columns=enc_iva)
+
+            buffer = io.BytesIO()
+            with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+                df_res.to_excel(writer, index=False, sheet_name="Resumen_Mensual")
+                df_iva_exp.to_excel(writer, index=False, sheet_name="Facturacion_IVA")
+
+                cols_existentes = [c for c in cols_num if c in df_res.columns]
+                totales = df_res[cols_existentes].sum().reset_index()
+                totales.columns = ["Concepto", "Total_Mes"]
+                totales.to_excel(writer, index=False, sheet_name="Totales_Control")
+
+            st.download_button(
+                label="Descargar Excel ordenado para la Contadora",
+                data=buffer.getvalue(),
+                file_name=f"cierre_mensual_{date.today().strftime('%m_%Y')}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                type="primary",
+                use_container_width=True,
+            )
+        else:
+            st.info("Todavía no hay días cargados en `RESUMEN_MES`. Cargá el primer día desde las pestañas 1 a 4.")
+    except Exception as e:
+        st.error(f"Error al leer los datos de cierre: {e}")
