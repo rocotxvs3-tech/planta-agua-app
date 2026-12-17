@@ -1,6 +1,6 @@
 import io
 import math
-from datetime import date
+from datetime import date, datetime
 import pandas as pd
 import streamlit as st
 import gspread
@@ -104,6 +104,54 @@ def num_seguro(val, default=0.0) -> float:
     if pd.isna(n) or math.isinf(float(n)):
         return float(default)
     return float(n)
+
+
+def _parsear_fecha_celda(val, fecha_ref: date) -> date | None:
+    if val is None:
+        return None
+    if isinstance(val, datetime):
+        return val.date()
+    if isinstance(val, date):
+        return val
+    s = str(val).strip()
+    if not s:
+        return None
+    if " " in s:
+        s_parte_fecha = s.split(" ")[0].strip()
+    else:
+        s_parte_fecha = s
+
+    # Soporte DDMM (ej. "1712" o "0109") usando año/mes de fecha_ref si aplica
+    if len(s_parte_fecha) == 4 and s_parte_fecha.isdigit():
+        dd = int(s_parte_fecha[:2])
+        mm = int(s_parte_fecha[2:])
+        try:
+            return date(fecha_ref.year, mm, dd)
+        except ValueError:
+            return None
+
+    formatos = [
+        "%Y-%m-%d",
+        "%Y/%m/%d",
+        "%d/%m/%Y",
+        "%d-%m-%Y",
+        "%d/%m/%y",
+        "%d-%m-%y",
+        "%Y-%m-%d %H:%M:%S",
+    ]
+    for fmt in formatos:
+        try:
+            return datetime.strptime(s, fmt).date()
+        except ValueError:
+            try:
+                return datetime.strptime(s_parte_fecha, fmt).date()
+            except ValueError:
+                continue
+
+    parsed = pd.to_datetime(s, errors="coerce", dayfirst=True)
+    if pd.notna(parsed):
+        return parsed.date()
+    return None
 
 
 def calcular_rendir_productos(df_prod: pd.DataFrame) -> tuple[pd.DataFrame, float, float, float]:
@@ -216,9 +264,9 @@ def _buscar_col(df: pd.DataFrame, candidatos: list[str]):
 
 def cargar_ventas_pestana(sh, nombre_pestana: str, fecha_dia: date, refresh_token: int):
     """
-    Lee la pestaña 'Ventas' (u otra indicada) con columnas:
-    Fecha | Cliente | Bidón 12 L | Bidón 20 L | Soda | Otro_Detalle | Otro_Cant |
-    Importe | Efectivo | Transferencia | Forma_Pago | Faltante | Notas
+    Lee EXCLUSIVAMENTE las filas cuya 'Fecha' coincida con `fecha_dia`
+    en la pestaña 'Ventas' (u otra indicada). Si no hay filas de esa fecha,
+    devuelve DataFrames vacíos (nunca mezcla otras fechas).
     """
     if not nombre_pestana.strip():
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
@@ -232,13 +280,13 @@ def cargar_ventas_pestana(sh, nombre_pestana: str, fecha_dia: date, refresh_toke
 
     col_fecha = _buscar_col(df_v, ["fecha"])
     if col_fecha:
-        f_str = str(fecha_dia)
-        f_ddmm = fecha_dia.strftime("%d%m")
-        f_dmy = fecha_dia.strftime("%d/%m/%Y")
-        f_ymd_slash = fecha_dia.strftime("%Y/%m/%d")
-        mask_f = df_v[col_fecha].astype(str).str.strip().isin([f_str, f_ddmm, f_dmy, f_ymd_slash])
-        if mask_f.any():
-            df_v = df_v[mask_f].copy()
+        fechas_parseadas = df_v[col_fecha].apply(lambda v: _parsear_fecha_celda(v, fecha_dia))
+        df_v = df_v[fechas_parseadas == fecha_dia].copy()
+    else:
+        return pd.DataFrame(columns=df_v.columns), pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+
+    if df_v.empty:
+        return df_v, pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
 
     col_cli = _buscar_col(df_v, ["cliente"])
     col_b12 = _buscar_col(df_v, ["bidon 12 l", "bidon 12l", "a12l", "12 l", "12l"])
@@ -274,7 +322,6 @@ def cargar_ventas_pestana(sh, nombre_pestana: str, fecha_dia: date, refresh_toke
         if not cliente and (b12 + b20 + soda + otro_cant + importe + ef_val + tr_val + falt_val) == 0:
             continue
 
-        # Determinar efectivo cobrado al cliente
         if "ef" in forma_pago or ef_val > 0:
             monto_ef = ef_val if ef_val > 0 else (importe if "ef" in forma_pago and tr_val == 0 else 0.0)
             if monto_ef > 0 or "ef" in forma_pago:
@@ -288,7 +335,6 @@ def cargar_ventas_pestana(sh, nombre_pestana: str, fecha_dia: date, refresh_toke
                     "Monto_Efectivo": monto_ef,
                 })
 
-        # Determinar transferencia
         if "transf" in forma_pago or tr_val > 0:
             monto_tr = tr_val if tr_val > 0 else (importe if "transf" in forma_pago else 0.0)
             if monto_tr > 0 or "transf" in forma_pago:
@@ -297,7 +343,6 @@ def cargar_ventas_pestana(sh, nombre_pestana: str, fecha_dia: date, refresh_toke
                     "Monto": monto_tr,
                 })
 
-        # Faltante / deuda si aplica
         if falt_val > 0:
             detalle_f = " | ".join([x for x in [otro_det, notas] if x])
             falt_rows.append({
@@ -467,7 +512,6 @@ def crear_hoja_diaria(
     emp_neto = round(num_seguro(df_emp_calc["Monto_Neto"].sum()), 2) if not df_emp_calc.empty else 0.0
     emp_iva = round(num_seguro(df_emp_calc["IVA_21"].sum()), 2) if not df_emp_calc.empty else 0.0
 
-    # El dispensador figura en el total bruto, pero NO entra en la comisión
     base_comision = round(productos_sin_disp + emp_total, 2) if incluir_empresas_comision else productos_sin_disp
     comision_monto = round(base_comision * (num_seguro(comision_pct) / 100.0), 2)
 
@@ -814,12 +858,13 @@ with tab2:
         )
 
 with tab3:
-    st.subheader(f"Clientes y movimientos extraídos de '{pestana_ventas}' ({fecha_dia})")
+    st.subheader(f"Solo fecha seleccionada: {fecha_dia} (pestaña '{pestana_ventas}')")
     if not df_ventas_dia.empty:
-        with st.expander("Ver tabla completa leída desde la pestaña Ventas", expanded=False):
+        st.caption(f"Mostrando {len(df_ventas_dia)} registro(s) exactos de la fecha {fecha_dia}.")
+        with st.expander("Ver tabla completa leída para esta fecha", expanded=False):
             st.dataframe(df_ventas_dia, use_container_width=True)
     else:
-        st.info(f"No se encontraron filas para la fecha {fecha_dia} en la pestaña '{pestana_ventas}'. Podés cargar o completar abajo.")
+        st.info(f"No hay registros para la fecha **{fecha_dia}** en la pestaña **'{pestana_ventas}'**. Solo se filtrará esa fecha.")
 
     st.markdown("### Clientes que pagan en efectivo y entregas")
     df_cli_base = (
