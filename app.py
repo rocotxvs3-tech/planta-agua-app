@@ -42,6 +42,7 @@ ENCABEZADOS_RESUMEN = [
     "Reparto",
     "Personal",
     "Rendir_Productos",
+    "Dispensador_Natural",
     "Comision",
     "Viaticos",
     "Extras",
@@ -74,7 +75,7 @@ ENCABEZADOS_IVA = [
 
 st.set_page_config(page_title="Planta de Agua — Carga Diaria", layout="wide")
 st.title("Control Diario de Repartos y Cierre Contable")
-st.caption("Carga diaria en Google Sheets, comisión sobre total de empresas c/ IVA y cierre mensual para la contadora.")
+st.caption("Carga diaria en Google Sheets, dispensador fuera de comisión y cierre mensual para la contadora.")
 
 
 # ------------------------------------------------------------------------------
@@ -99,6 +100,23 @@ def num_seguro(val, default=0.0) -> float:
     if pd.isna(n) or math.isinf(float(n)):
         return float(default)
     return float(n)
+
+
+def calcular_rendir_productos(df_prod: pd.DataFrame) -> tuple[pd.DataFrame, float, float, float]:
+    df_p = df_prod.copy()
+    df_p["Precio Vta"] = pd.to_numeric(df_p["Precio Vta"], errors="coerce").fillna(0.0)
+    df_p["Inicial"] = pd.to_numeric(df_p["Inicial"], errors="coerce").fillna(0.0)
+    df_p["1° Recarga"] = pd.to_numeric(df_p["1° Recarga"], errors="coerce").fillna(0.0)
+    df_p["2° Recarga"] = pd.to_numeric(df_p["2° Recarga"], errors="coerce").fillna(0.0)
+    df_p["Final"] = pd.to_numeric(df_p["Final"], errors="coerce").fillna(0.0)
+    df_p["Saldo"] = df_p["Inicial"] + df_p["1° Recarga"] + df_p["2° Recarga"] - df_p["Final"]
+    df_p["Rendir"] = df_p["Saldo"] * df_p["Precio Vta"]
+
+    total_bruto = round(num_seguro(df_p["Rendir"].sum()), 2)
+    mask_disp = df_p["Producto"].astype(str).str.strip().str.lower().str.contains("dispensador", na=False)
+    dispensador_rendir = round(num_seguro(df_p.loc[mask_disp, "Rendir"].sum()), 2)
+    productos_sin_disp = round(total_bruto - dispensador_rendir, 2)
+    return df_p, total_bruto, dispensador_rendir, productos_sin_disp
 
 
 # ------------------------------------------------------------------------------
@@ -359,22 +377,14 @@ def crear_hoja_diaria(
     except gspread.WorksheetNotFound:
         ws = sh.add_worksheet(title=nombre_hoja, rows=170, cols=16)
 
-    df_p = df_prod.copy()
-    df_p["Precio Vta"] = pd.to_numeric(df_p["Precio Vta"], errors="coerce").fillna(0.0)
-    df_p["Inicial"] = pd.to_numeric(df_p["Inicial"], errors="coerce").fillna(0.0)
-    df_p["1° Recarga"] = pd.to_numeric(df_p["1° Recarga"], errors="coerce").fillna(0.0)
-    df_p["2° Recarga"] = pd.to_numeric(df_p["2° Recarga"], errors="coerce").fillna(0.0)
-    df_p["Final"] = pd.to_numeric(df_p["Final"], errors="coerce").fillna(0.0)
-    df_p["Saldo"] = df_p["Inicial"] + df_p["1° Recarga"] + df_p["2° Recarga"] - df_p["Final"]
-    df_p["Rendir"] = df_p["Saldo"] * df_p["Precio Vta"]
+    df_p, total_bruto, dispensador_rendir, productos_sin_disp = calcular_rendir_productos(df_prod)
 
-    total_bruto = round(num_seguro(df_p["Rendir"].sum()), 2)
     emp_total = round(num_seguro(df_emp_calc["Total"].sum()), 2) if not df_emp_calc.empty else 0.0
     emp_neto = round(num_seguro(df_emp_calc["Monto_Neto"].sum()), 2) if not df_emp_calc.empty else 0.0
     emp_iva = round(num_seguro(df_emp_calc["IVA_21"].sum()), 2) if not df_emp_calc.empty else 0.0
 
-    # Comisión calculada sobre Productos + TOTAL de Empresas (con IVA incluido)
-    base_comision = round(total_bruto + emp_total, 2) if incluir_empresas_comision else total_bruto
+    # El dispensador figura en el total bruto, pero NO entra en la comisión
+    base_comision = round(productos_sin_disp + emp_total, 2) if incluir_empresas_comision else productos_sin_disp
     comision_monto = round(base_comision * (num_seguro(comision_pct) / 100.0), 2)
     total_gastos = round(comision_monto + num_seguro(viaticos) + num_seguro(extras) + num_seguro(combustible), 2)
     neto_a_rendir = round(total_bruto - total_gastos, 2)
@@ -413,9 +423,14 @@ def crear_hoja_diaria(
             num_seguro(r["Saldo"]),
             num_seguro(r["Rendir"]),
         ])
-    filas.append(["TOTAL BRUTO A RENDIR", "", "", "", "", "", "", total_bruto])
+    filas.append(["Dispensador Natural (sin comisión)", "", "", "", "", "", "", dispensador_rendir])
+    filas.append(["TOTAL BRUTO A RENDIR (incluye dispensador)", "", "", "", "", "", "", total_bruto])
 
-    detalle_com = f"{comision_pct}% (Prod + Total Empresas c/ IVA)" if incluir_empresas_comision else f"{comision_pct}% (Solo Prod)"
+    detalle_com = (
+        f"{comision_pct}% (Prod sin Dispensador + Total Empresas c/ IVA)"
+        if incluir_empresas_comision
+        else f"{comision_pct}% (Solo Prod sin Dispensador)"
+    )
     filas += [
         [],
         ["=== 2. CAJA, GASTOS Y CONTROL ==="],
@@ -544,6 +559,7 @@ def crear_hoja_diaria(
         "Reparto": reparto,
         "Personal": personal,
         "Rendir_Productos": total_bruto,
+        "Dispensador_Natural": dispensador_rendir,
         "Comision": comision_monto,
         "Viaticos": num_seguro(viaticos),
         "Extras": num_seguro(extras),
@@ -622,15 +638,11 @@ with tab1:
     ])
     df_prod = st.data_editor(df_init_prod, use_container_width=True, num_rows="dynamic", key="ed_prod")
 
-    preview = df_prod.copy()
-    preview["Saldo"] = (
-        pd.to_numeric(preview["Inicial"], errors="coerce").fillna(0)
-        + pd.to_numeric(preview["1° Recarga"], errors="coerce").fillna(0)
-        + pd.to_numeric(preview["2° Recarga"], errors="coerce").fillna(0)
-        - pd.to_numeric(preview["Final"], errors="coerce").fillna(0)
-    )
-    preview["Rendir"] = preview["Saldo"] * pd.to_numeric(preview["Precio Vta"], errors="coerce").fillna(0)
-    st.metric("Total Bruto a Rendir ($)", f"{preview['Rendir'].sum():,.2f}")
+    _, total_bruto_prev, disp_prev, prod_sin_disp_prev = calcular_rendir_productos(df_prod)
+    k1, k2, k3 = st.columns(3)
+    k1.metric("Total Bruto a Rendir ($)", f"{total_bruto_prev:,.2f}")
+    k2.metric("Dispensador Natural ($)", f"{disp_prev:,.2f}")
+    k3.metric("Base Productos p/ Comisión ($)", f"{prod_sin_disp_prev:,.2f}")
 
 with tab2:
     st.subheader("Gastos, billetes y control de caja")
@@ -644,6 +656,7 @@ with tab2:
         "Incluir total de empresas (con IVA) en el cálculo de comisión",
         value=True,
     )
+    st.caption("Nota: Dispensador Natural figura en el total bruto pero no se suma en la comisión.")
 
     st.divider()
     st.subheader("Conteo de billetes")
@@ -803,6 +816,7 @@ with tab5:
             df_res = pd.DataFrame(filas_res, columns=cols_res)
             cols_num = [
                 "Rendir_Productos",
+                "Dispensador_Natural",
                 "Comision",
                 "Viaticos",
                 "Extras",
